@@ -1,47 +1,38 @@
-name: Generate Daily Blog Post
+name: Naver Blog Draft (manual)
 
+# 매일 자동 발행은 껐습니다. Actions 탭에서 "Run workflow"를 눌러 키워드를 넣을 때만 돌고,
+# 결과 초안은 레포에 커밋하지 않고 실행 결과의 Artifacts(naver-drafts)로 내려받습니다.
 on:
-  schedule:
-    # 매일 UTC 기준 21시 = 한국 시간(KST) 오전 6시에 글 작성 실행 (API 트래픽 적은 시간)
-    - cron: '0 21 * * *'
-  workflow_dispatch: # 직접 버튼을 눌러서 테스트 해볼 수 있도록 옵션 활성화
+  workflow_dispatch:
+    inputs:
+      keyword:
+        description: '핵심 키워드'
+        required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  generate_post:
+  draft:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    
+    timeout-minutes: 20
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: Install Dependencies
-        run: |
-          pip install -r requirements.txt
+      - run: pip install -r requirements.txt
 
-      - name: Generate Post with AI (Gemini) and Send Newsletter
+      - name: Generate draft
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
-          RESEND_AUDIENCE_ID: ${{ secrets.RESEND_AUDIENCE_ID }}
-          RESEND_FROM_EMAIL: ${{ secrets.RESEND_FROM_EMAIL }}
-          PYTHONUNBUFFERED: "1"
-        run: |
-          python generate_post.py
+          KEYWORD: ${{ github.event.inputs.keyword }}
+        run: python draft_generator.py "$KEYWORD"
 
-      - name: Commit and Push
-        run: |
-          git config --global user.name "AI Blog Bot"
-          git config --global user.email "ai-bot@dailybetter.com"
-          git add src/content/*.md
-          git commit -m "docs: Auto-generated new blog post" || echo "No changes to commit"
-          git push
+      - uses: actions/upload-artifact@v4
+        with:
+          name: naver-drafts
+          path: drafts/
