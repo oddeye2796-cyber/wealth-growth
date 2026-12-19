@@ -5,6 +5,13 @@ import rehypeRaw from 'rehype-raw';
 import Link from 'next/link';
 import { ArrowLeft } from 'lucide-react';
 import type { Metadata } from 'next';
+import { notFound } from 'next/navigation';
+import fs from 'fs';
+import path from 'path';
+
+function postExists(slug: string) {
+  return fs.existsSync(path.join(process.cwd(), 'src', 'content', `${slug}.md`));
+}
 
 export async function generateStaticParams() {
   const posts = getAllPosts();
@@ -15,6 +22,7 @@ export async function generateStaticParams() {
 
 export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }): Promise<Metadata> {
   const { slug } = await params;
+  if (!postExists(slug)) return {};
   const post = getPostBySlug(slug);
   return {
     title: `${post.title} | Daily Better`,
@@ -24,6 +32,7 @@ export async function generateMetadata({ params }: { params: Promise<{ slug: str
 
 export default async function PostPage({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
+  if (!postExists(slug)) notFound();
   const post = getPostBySlug(slug);
 
   return (
