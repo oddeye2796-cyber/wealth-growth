@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'crypto';
 import { generateJson, type Source } from '@/lib/draftModel';
+import { naverReady, searchNews, blogCount, trends, type NewsItem, type Trend } from '@/lib/naver';
 
 // AI 응답(웹 검색 포함)을 기다리는 최대 시간 (초)
 export const maxDuration = 120;
@@ -81,9 +82,88 @@ type KeywordIdea = {
   titles: string[];
   checkSources: string[];
   experiencePoints: string[];
+  newsRefs?: number[];
+  blogCount?: number | null;
+  trend?: Trend;
+  news?: { title: string; link: string; date: string }[];
 };
 
-function parseKeywords(text: string): KeywordIdea[] {
+const LIFE_QUERIES = ['정부 지원사업 신청 접수', '지원금 신청 방법', '제도 개편 시행'];
+const IT_QUERIES = ['스마트공장 지원사업 공고', 'AI 바우처 공고', '중소기업 업무 자동화 지원'];
+
+function buildNaverKeywordPrompt(news: NewsItem[], topic: string, exclude: string[]): string {
+  const list = news.map((n, i) => `[${i}] ${n.date} ${n.title} — ${n.summary}`).join('\n');
+  return `# 역할
+너는 네이버 블로그(일상/생활, IT/컴퓨터 분야)의 공개 정부 지원사업 공고·생활 제도 해설 글을 기획하는 편집 보조자다.
+${COMMON_RULES}
+
+# 자료: 네이버 뉴스 최신 기사 (번호 매김)
+${list}
+
+# 할 일
+오늘 날짜: ${todayKst()}
+${topic ? `형이 원하는 주제 방향: ${topic}\n` : ''}위 기사에 실제로 나온 사업·제도만 바탕으로, 사람들이 네이버에서 검색할 만한 세부 키워드 후보 8개를 뽑는다.
+- 일상/생활(생활 제도·일반 정부 지원사업 공개 공고) 5개, IT/컴퓨터(스마트공장·AI 바우처·업무 자동화 등) 3개
+- 키워드는 2~4단어 검색어 형태 (예: "청년 월세 지원 신청 방법")
+- 제외: 재테크 일반, 개별 종목/수익률, 과장형 이슈, 기사에 근거가 없는 주제
+- 아래 이미 다룬 키워드와 같거나 비슷한 주제는 제외:
+${exclude.length ? exclude.map((k) => `  - ${k}`).join('\n') : '  - (없음)'}
+- 날짜·금액을 지어내지 않는다
+
+각 후보마다:
+1. titles: 제목 후보 5개 (키워드를 앞에, 30자 안팎, "무조건"/"1%만 아는"/"모르면 손해"/수익 금액 약속 금지)
+2. checkSources: 사실 확인에 쓸 공식 기관·공고문 확인처
+3. experiencePoints: [내 경험: 직접 쓰기] 포인트 1~2개
+4. newsRefs: 근거 기사 번호 (위 [숫자])
+
+# 출력
+설명 없이 아래 JSON 하나로만 답한다.
+{"keywords": [{"keyword": "...", "category": "일상/생활" 또는 "IT/컴퓨터", "titles": [...], "checkSources": [...], "experiencePoints": [...], "newsRefs": [0, 3]}]}`;
+}
+
+const TREND_WEIGHT: Record<Trend, number> = { up: 1.5, flat: 1, unknown: 0.9, down: 0.6 };
+
+// 경쟁(블로그 글 수)이 적고 검색 추세가 오를수록 점수가 높습니다.
+function score(i: KeywordIdea): number {
+  const count = typeof i.blogCount === 'number' ? i.blogCount : 100000;
+  return TREND_WEIGHT[i.trend ?? 'unknown'] / Math.log10(count + 10);
+}
+
+async function recommendWithNaver(topic: string, exclude: string[]) {
+  const queries = [...(topic ? [topic] : []), ...LIFE_QUERIES, ...IT_QUERIES];
+  const batches = await Promise.all(queries.map((q) => searchNews(q, 8)));
+  const seen = new Set<string>();
+  const news: NewsItem[] = [];
+  for (const n of batches.flat()) {
+    if (!n.title || seen.has(n.title)) continue;
+    seen.add(n.title);
+    news.push(n);
+  }
+  if (news.length === 0) return null;
+
+  const result = await generateJson(buildNaverKeywordPrompt(news.slice(0, 50), topic, exclude), { search: false });
+  if ('error' in result) return { error: result.error, status: result.status };
+  const candidates = parseKeywords(result.text, 8);
+  if (candidates.length === 0) return { error: '추천을 읽지 못했어요. 한 번 더 눌러 주세요.', status: 502 };
+
+  const counts = await Promise.all(candidates.map((c) => blogCount(c.keyword)));
+  const trendMap = await trends(candidates.map((c) => c.keyword));
+  candidates.forEach((c, idx) => {
+    c.blogCount = counts[idx];
+    c.trend = trendMap[c.keyword] ?? 'unknown';
+    c.news = (c.newsRefs ?? [])
+      .filter((n) => Number.isInteger(n) && n >= 0 && n < news.length)
+      .slice(0, 3)
+      .map((n) => ({ title: news[n].title, link: news[n].link, date: news[n].date }));
+  });
+
+  const isIt = (c: KeywordIdea) => c.category.includes('IT');
+  const life = candidates.filter((c) => !isIt(c)).sort((a, b) => score(b) - score(a)).slice(0, 2);
+  const it = candidates.filter(isIt).sort((a, b) => score(b) - score(a)).slice(0, 1);
+  return { keywords: [...life, ...it] };
+}
+
+function parseKeywords(text: string, max = 3): KeywordIdea[] {
   const obj = parseJsonLoose(text);
   if (!obj || !Array.isArray(obj.keywords)) return [];
   return (obj.keywords as Record<string, unknown>[])
@@ -93,9 +173,10 @@ function parseKeywords(text: string): KeywordIdea[] {
       titles: strList(k?.titles, 5),
       checkSources: strList(k?.checkSources, 5),
       experiencePoints: strList(k?.experiencePoints, 3),
+      newsRefs: Array.isArray(k?.newsRefs) ? (k.newsRefs as unknown[]).map(Number) : [],
     }))
     .filter((k) => k.keyword)
-    .slice(0, 3);
+    .slice(0, max);
 }
 
 // ───────── 모드 B: 초안 ─────────
@@ -209,6 +290,18 @@ export async function POST(request: Request) {
   if (input.mode === 'keywords') {
     const topic = typeof input.topic === 'string' ? input.topic.trim().slice(0, 100) : '';
     const exclude = strList(input.exclude, 80).map((k) => k.slice(0, 60));
+
+    if (naverReady()) {
+      const r = await recommendWithNaver(topic, exclude);
+      if (r && 'error' in r) {
+        return Response.json({ error: r.error }, { status: r.status });
+      }
+      if (r && r.keywords.length > 0) {
+        return Response.json({ keywords: r.keywords, basis: 'naver', searched: true, sources: [] });
+      }
+      // 뉴스를 못 가져왔으면 아래 Gemini 방식으로 넘어갑니다.
+    }
+
     const result = await generateJson(buildKeywordPrompt(topic, exclude), { search: true });
     if ('error' in result) {
       return Response.json({ error: result.error }, { status: result.status });
@@ -217,7 +310,12 @@ export async function POST(request: Request) {
     if (keywords.length === 0) {
       return Response.json({ error: '추천을 읽지 못했어요. 한 번 더 눌러 주세요.' }, { status: 502 });
     }
-    return Response.json({ keywords, searched: result.searched, sources: result.sources });
+    return Response.json({
+      keywords,
+      basis: naverReady() ? 'gemini-fallback' : 'gemini-no-naver-key',
+      searched: result.searched,
+      sources: result.sources,
+    });
   }
 
   const keyword = typeof input.keyword === 'string' ? input.keyword.trim().slice(0, 100) : '';

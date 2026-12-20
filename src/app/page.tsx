@@ -9,6 +9,9 @@ type KeywordIdea = {
   titles: string[];
   checkSources: string[];
   experiencePoints: string[];
+  blogCount?: number | null;
+  trend?: 'up' | 'flat' | 'down' | 'unknown';
+  news?: { title: string; link: string; date: string }[];
 };
 type Draft = {
   titles: string[];
@@ -24,6 +27,13 @@ type Draft = {
 const PW_KEY = 'draftTool.password';
 const KW_KEY = 'draftTool.keywords';
 const HISTORY_KEY = 'draftTool.recommended';
+
+const TREND_LABEL: Record<string, string> = {
+  up: '최근 검색 늘어나는 중',
+  flat: '최근 검색 비슷함',
+  down: '최근 검색 줄어드는 중',
+  unknown: '검색 추세 확인 못 함',
+};
 
 const PUBLISH_CHECKLIST = [
   '줄간격 180 적용, 모바일 미리보기 확인',
@@ -142,6 +152,7 @@ export default function DraftTool() {
   const [topic, setTopic] = useState('');
   const [ideas, setIdeas] = useState<KeywordIdea[]>([]);
   const [ideasSearched, setIdeasSearched] = useState(true);
+  const [ideasBasis, setIdeasBasis] = useState('');
   const [ideasSources, setIdeasSources] = useState<Source[]>([]);
   const [kwLoading, setKwLoading] = useState(false);
   const [kwError, setKwError] = useState('');
@@ -240,6 +251,7 @@ export default function DraftTool() {
         const list: KeywordIdea[] = Array.isArray(data.keywords) ? data.keywords : [];
         setIdeas(list);
         setIdeasSearched(Boolean(data.searched));
+        setIdeasBasis(typeof data.basis === 'string' ? data.basis : '');
         setIdeasSources(Array.isArray(data.sources) ? data.sources : []);
         saveHistory([...history, ...list.map((i) => i.keyword)]);
       } else if (res.status !== 401) {
@@ -309,7 +321,7 @@ export default function DraftTool() {
       <div style={box}>
         <label style={label} htmlFor="topic">오늘 키워드 추천 받기</label>
         <p style={{ ...muted, marginBottom: '0.5rem' }}>
-          일상/생활 2개, IT/컴퓨터 1개를 뽑아요. 이미 추천받았거나 목록에 있는 키워드는 빼요. 원하는 방향이 있으면 적어 주세요(비워도 돼요).
+          네이버 최신 뉴스에서 후보를 뽑고, 블로그 글 수(경쟁)와 검색 추세로 순위를 매겨 일상/생활 2개, IT/컴퓨터 1개를 골라요. 이미 추천받았거나 목록에 있는 키워드는 빼요. 원하는 방향이 있으면 적어 주세요(비워도 돼요).
         </p>
         <div style={{ display: 'flex', gap: '0.5rem' }}>
           <input
@@ -328,9 +340,19 @@ export default function DraftTool() {
 
         {ideas.length > 0 && (
           <div style={{ marginTop: '1rem' }}>
-            {!ideasSearched && (
+            {ideasBasis === 'gemini-no-naver-key' && (
               <p style={{ ...muted, color: '#fbbf24', marginBottom: '0.75rem' }}>
-                이번에는 웹 검색 없이 뽑은 후보예요. 실제 공고가 있는지 꼭 확인하세요.
+                네이버 API 키가 아직 없어서 Gemini만으로 뽑았어요. Vercel 환경변수에 NAVER_CLIENT_ID, NAVER_CLIENT_SECRET을 넣으면 네이버 기준으로 바뀌어요.
+              </p>
+            )}
+            {ideasBasis === 'gemini-fallback' && (
+              <p style={{ ...muted, color: '#fbbf24', marginBottom: '0.75rem' }}>
+                네이버 뉴스를 가져오지 못해서 이번엔 Gemini만으로 뽑았어요. 네이버 키가 맞는지 확인해 주세요.
+              </p>
+            )}
+            {ideasBasis !== 'naver' && !ideasSearched && (
+              <p style={{ ...muted, color: '#fbbf24', marginBottom: '0.75rem' }}>
+                웹 검색 없이 뽑은 후보예요. 실제 공고가 있는지 꼭 확인하세요.
               </p>
             )}
             {ideas.map((idea) => {
@@ -348,6 +370,31 @@ export default function DraftTool() {
                       {saved ? '담김' : '목록에 담기'}
                     </button>
                   </div>
+                  {(idea.blogCount !== undefined || idea.trend) && (
+                    <div style={{ ...muted, marginTop: '0.3rem' }}>
+                      {typeof idea.blogCount === 'number'
+                        ? `네이버 블로그 글 ${idea.blogCount.toLocaleString('ko-KR')}개`
+                        : idea.blogCount === null
+                          ? '블로그 글 수 확인 못 함'
+                          : ''}
+                      {idea.trend ? ` · ${TREND_LABEL[idea.trend]}` : ''}
+                    </div>
+                  )}
+                  {idea.news && idea.news.length > 0 && (
+                    <>
+                      <div style={{ ...muted, margin: '0.6rem 0 0.3rem' }}>근거 뉴스</div>
+                      <ul style={{ paddingLeft: '1.2rem', fontSize: '0.9rem' }}>
+                        {idea.news.map((n) => (
+                          <li key={n.link}>
+                            <a href={n.link} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--primary-hover)' }}>
+                              {n.title}
+                            </a>{' '}
+                            <span style={muted}>{n.date}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </>
+                  )}
                   <div style={{ ...muted, margin: '0.6rem 0 0.3rem' }}>제목 후보 (누르면 이 제목으로 초안 준비)</div>
                   <ol style={{ paddingLeft: '1.2rem' }}>
                     {idea.titles.map((t) => (
@@ -390,7 +437,7 @@ export default function DraftTool() {
             })}
             <SourceList sources={ideasSources} />
             <p style={{ ...muted, marginTop: '0.75rem' }}>
-              제목을 누르면 아래 초안 칸에 채워져요. 공고문 본문을 참고 자료에 붙여 넣으면 그 안에서만 날짜·금액을 써요. AI가 뽑은 후보라 실제 검색량은 네이버 데이터랩 등에서 확인하세요.
+              제목을 누르면 아래 초안 칸에 채워져요. 공고문 본문을 참고 자료에 붙여 넣으면 그 안에서만 날짜·금액을 써요. 블로그 글 수와 추세는 네이버 API 값이고, 정확한 월 검색량은 아니에요.
             </p>
           </div>
         )}
