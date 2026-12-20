@@ -45,7 +45,7 @@ async function naverFetch(
   let first: Response | null = null;
   for (const way of order) {
     const url = (way === 'hub' ? HUB + PATHS[kind].hub : LEGACY + PATHS[kind].legacy) + query;
-    const auth =
+    const auth: Record<string, string> =
       way === 'hub'
         ? { 'X-NCP-APIGW-API-KEY-ID': k.id, 'X-NCP-APIGW-API-KEY': k.secret }
         : { 'X-Naver-Client-Id': k.id, 'X-Naver-Client-Secret': k.secret };
