@@ -1,11 +1,36 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
-type Draft = { titles: string[]; body: string; checklist: string[]; warnings: string[] };
+type Source = { title: string; url: string };
+type KeywordIdea = {
+  keyword: string;
+  category: string;
+  titles: string[];
+  checkSources: string[];
+  experiencePoints: string[];
+};
+type Draft = {
+  titles: string[];
+  body: string;
+  hashtags: string[];
+  thumbnailPrompt: string;
+  review: { mismatches: string[]; exaggerations: string[] };
+  warnings: string[];
+  searched: boolean;
+  sources: Source[];
+};
 
 const PW_KEY = 'draftTool.password';
 const KW_KEY = 'draftTool.keywords';
+const HISTORY_KEY = 'draftTool.recommended';
+
+const PUBLISH_CHECKLIST = [
+  '줄간격 180 적용, 모바일 미리보기 확인',
+  'Ctrl+F로 [확인 필요], [내 경험: 직접 쓰기] 남은 곳 없는지 확인',
+  '공고문·공식 페이지 실제 화면 캡처 1장 이상 넣기',
+  '이미지 대체텍스트(설명) 입력',
+];
 
 const box: React.CSSProperties = {
   background: 'var(--card-bg)',
@@ -41,6 +66,8 @@ const smallBtn: React.CSSProperties = {
   background: '#262626',
 };
 const label: React.CSSProperties = { display: 'block', fontWeight: 600, marginBottom: '0.5rem' };
+const muted: React.CSSProperties = { color: 'var(--text-muted)', fontSize: '0.9rem' };
+const errorText: React.CSSProperties = { color: '#f87171', marginTop: '0.75rem' };
 
 async function copyText(text: string): Promise<boolean> {
   try {
@@ -74,34 +101,72 @@ function CopyButton({ text, buttonLabel = '복사' }: { text: string; buttonLabe
   );
 }
 
+function SectionTitle({ n, text, right }: { n: number; text: string; right?: React.ReactNode }) {
+  return (
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
+      <span style={{ fontWeight: 700 }}>
+        {n}. {text}
+      </span>
+      {right}
+    </div>
+  );
+}
+
+function SourceList({ sources }: { sources: Source[] }) {
+  if (sources.length === 0) return null;
+  return (
+    <div style={{ marginTop: '0.75rem' }}>
+      <div style={{ ...muted, marginBottom: '0.3rem' }}>검색에 쓴 페이지 (직접 열어 확인하세요)</div>
+      <ul style={{ paddingLeft: '1.2rem', fontSize: '0.88rem' }}>
+        {sources.map((s) => (
+          <li key={s.url}>
+            <a href={s.url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--primary-hover)' }}>
+              {s.title}
+            </a>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 export default function DraftTool() {
   const [password, setPassword] = useState('');
   const [unlocked, setUnlocked] = useState(false);
   const [ready, setReady] = useState(false);
 
   const [keywords, setKeywords] = useState<string[]>([]);
+  const [history, setHistory] = useState<string[]>([]);
   const [newKeyword, setNewKeyword] = useState('');
-  const [keyword, setKeyword] = useState('');
-  const [reference, setReference] = useState('');
 
   const [topic, setTopic] = useState('');
-  const [suggestions, setSuggestions] = useState<{ keyword: string; why: string }[]>([]);
+  const [ideas, setIdeas] = useState<KeywordIdea[]>([]);
+  const [ideasSearched, setIdeasSearched] = useState(true);
+  const [ideasSources, setIdeasSources] = useState<Source[]>([]);
   const [kwLoading, setKwLoading] = useState(false);
   const [kwError, setKwError] = useState('');
 
+  const [keyword, setKeyword] = useState('');
+  const [title, setTitle] = useState('');
+  const [reference, setReference] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [draft, setDraft] = useState<Draft | null>(null);
 
+  const draftFormRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
-    const savedPw = localStorage.getItem(PW_KEY);
-    const savedKw = localStorage.getItem(KW_KEY);
-    if (savedKw) {
+    const readList = (key: string): string[] => {
       try {
-        const list = JSON.parse(savedKw);
-        if (Array.isArray(list)) setKeywords(list.map(String));
-      } catch {}
-    }
+        const v = JSON.parse(localStorage.getItem(key) || '[]');
+        return Array.isArray(v) ? v.map(String) : [];
+      } catch {
+        return [];
+      }
+    };
+    setKeywords(readList(KW_KEY));
+    setHistory(readList(HISTORY_KEY));
+    const savedPw = localStorage.getItem(PW_KEY);
     if (savedPw) {
       setPassword(savedPw);
       setUnlocked(true);
@@ -114,18 +179,33 @@ export default function DraftTool() {
     localStorage.setItem(KW_KEY, JSON.stringify(list));
   }
 
-  async function unlock() {
-    setError('');
+  function saveHistory(list: string[]) {
+    const trimmed = list.slice(-60);
+    setHistory(trimmed);
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(trimmed));
+  }
+
+  async function post(body: Record<string, unknown>) {
     const res = await fetch('/api/draft', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password, checkOnly: true }),
+      body: JSON.stringify({ password, ...body }),
     });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      lock();
+      setError('비밀번호가 바뀌었어요. 다시 입력해 주세요.');
+    }
+    return { res, data };
+  }
+
+  async function unlock() {
+    setError('');
+    const { res, data } = await post({ checkOnly: true });
     if (res.ok) {
       localStorage.setItem(PW_KEY, password);
       setUnlocked(true);
-    } else {
+    } else if (res.status !== 401) {
       setError(data.error || '열지 못했어요.');
     }
   }
@@ -137,35 +217,33 @@ export default function DraftTool() {
     setDraft(null);
   }
 
-  function addKeyword() {
-    const k = newKeyword.trim();
-    if (!k || keywords.includes(k)) return;
-    saveKeywords([...keywords, k]);
-    setNewKeyword('');
+  function addKeyword(k: string) {
+    const v = k.trim();
+    if (!v || keywords.includes(v)) return;
+    saveKeywords([...keywords, v]);
+  }
+
+  function useForDraft(k: string, t: string) {
+    setKeyword(k);
+    setTitle(t);
+    draftFormRef.current?.scrollIntoView({ behavior: 'smooth' });
   }
 
   async function recommend() {
-    if (!topic.trim()) {
-      setKwError('주제를 입력해 주세요.');
-      return;
-    }
     setKwError('');
-    setSuggestions([]);
+    setIdeas([]);
     setKwLoading(true);
     try {
-      const res = await fetch('/api/draft', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password, mode: 'keywords', topic }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 401) {
-        lock();
-        setError('비밀번호가 바뀌었어요. 다시 입력해 주세요.');
-      } else if (!res.ok) {
+      const exclude = Array.from(new Set([...keywords, ...history]));
+      const { res, data } = await post({ mode: 'keywords', topic, exclude });
+      if (res.ok) {
+        const list: KeywordIdea[] = Array.isArray(data.keywords) ? data.keywords : [];
+        setIdeas(list);
+        setIdeasSearched(Boolean(data.searched));
+        setIdeasSources(Array.isArray(data.sources) ? data.sources : []);
+        saveHistory([...history, ...list.map((i) => i.keyword)]);
+      } else if (res.status !== 401) {
         setKwError(data.error || '추천을 받지 못했어요.');
-      } else {
-        setSuggestions(Array.isArray(data.keywords) ? data.keywords : []);
       }
     } catch {
       setKwError('연결이 끊겼어요. 다시 눌러 주세요.');
@@ -176,26 +254,19 @@ export default function DraftTool() {
 
   async function generate() {
     if (!keyword.trim()) {
-      setError('키워드를 입력하거나 목록에서 골라 주세요.');
+      setError('키워드를 입력하거나 추천·목록에서 골라 주세요.');
       return;
     }
     setError('');
     setDraft(null);
     setLoading(true);
     try {
-      const res = await fetch('/api/draft', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password, keyword, reference }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 401) {
-        lock();
-        setError('비밀번호가 바뀌었어요. 다시 입력해 주세요.');
-      } else if (!res.ok) {
-        setError(data.error || '초안을 만들지 못했어요.');
-      } else {
+      const { res, data } = await post({ keyword, title, reference });
+      if (res.ok) {
         setDraft(data as Draft);
+        if (!history.includes(keyword.trim())) saveHistory([...history, keyword.trim()]);
+      } else if (res.status !== 401) {
+        setError(data.error || '초안을 만들지 못했어요.');
       }
     } catch {
       setError('연결이 끊겼어요. 다시 눌러 주세요.');
@@ -221,7 +292,7 @@ export default function DraftTool() {
             onKeyDown={(e) => e.key === 'Enter' && unlock()}
           />
           <button style={{ ...btn, width: '100%' }} onClick={unlock}>열기</button>
-          {error && <p style={{ color: '#f87171', marginTop: '0.75rem' }}>{error}</p>}
+          {error && <p style={errorText}>{error}</p>}
         </div>
       </div>
     );
@@ -234,68 +305,102 @@ export default function DraftTool() {
         <button style={smallBtn} onClick={lock}>잠그기</button>
       </div>
 
+      {/* 모드 A: 키워드 추천 */}
       <div style={box}>
-        <label style={label} htmlFor="topic">키워드 추천 받기</label>
-        <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem', marginBottom: '0.5rem' }}>
-          주제를 넣으면 후보 10개가 나와요. AI가 뽑은 후보라 실제 검색량은 네이버 데이터랩 등에서 확인하고 고르세요.
+        <label style={label} htmlFor="topic">오늘 키워드 추천 받기</label>
+        <p style={{ ...muted, marginBottom: '0.5rem' }}>
+          일상/생활 2개, IT/컴퓨터 1개를 뽑아요. 이미 추천받았거나 목록에 있는 키워드는 빼요. 원하는 방향이 있으면 적어 주세요(비워도 돼요).
         </p>
-        <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.75rem' }}>
+        <div style={{ display: 'flex', gap: '0.5rem' }}>
           <input
             id="topic"
             style={input}
-            placeholder="예: 청년 지원금, 연말정산"
+            placeholder="예: 연말정산, 청년 지원금 (선택)"
             value={topic}
             onChange={(e) => setTopic(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && !kwLoading && recommend()}
           />
           <button style={{ ...btn, opacity: kwLoading ? 0.6 : 1 }} onClick={recommend} disabled={kwLoading}>
-            {kwLoading ? '찾는 중…' : '추천 받기'}
+            {kwLoading ? '찾는 중… (최대 1분)' : '추천 받기'}
           </button>
         </div>
-        {kwError && <p style={{ color: '#f87171', marginBottom: '0.5rem' }}>{kwError}</p>}
-        {suggestions.length > 0 && (
-          <ul style={{ listStyle: 'none' }}>
-            {suggestions.map((s) => {
-              const saved = keywords.includes(s.keyword);
+        {kwError && <p style={errorText}>{kwError}</p>}
+
+        {ideas.length > 0 && (
+          <div style={{ marginTop: '1rem' }}>
+            {!ideasSearched && (
+              <p style={{ ...muted, color: '#fbbf24', marginBottom: '0.75rem' }}>
+                이번에는 웹 검색 없이 뽑은 후보예요. 실제 공고가 있는지 꼭 확인하세요.
+              </p>
+            )}
+            {ideas.map((idea) => {
+              const saved = keywords.includes(idea.keyword);
               return (
-                <li
-                  key={s.keyword}
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    gap: '0.75rem',
-                    alignItems: 'center',
-                    padding: '0.5rem 0',
-                    borderTop: '1px solid var(--card-border)',
-                  }}
-                >
-                  <div>
-                    <div style={{ fontWeight: 600 }}>{s.keyword}</div>
-                    {s.why && <div style={{ color: 'var(--text-muted)', fontSize: '0.88rem' }}>{s.why}</div>}
-                  </div>
-                  <div style={{ display: 'flex', gap: '0.4rem' }}>
-                    <button
-                      style={smallBtn}
-                      disabled={saved}
-                      onClick={() => saveKeywords([...keywords, s.keyword])}
-                    >
+                <div key={idea.keyword} style={{ borderTop: '1px solid var(--card-border)', padding: '0.9rem 0' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.75rem', alignItems: 'center' }}>
+                    <div>
+                      {idea.category && (
+                        <span style={{ ...muted, fontSize: '0.8rem', marginRight: '0.4rem' }}>[{idea.category}]</span>
+                      )}
+                      <span style={{ fontWeight: 700, fontSize: '1.05rem' }}>{idea.keyword}</span>
+                    </div>
+                    <button style={smallBtn} disabled={saved} onClick={() => addKeyword(idea.keyword)}>
                       {saved ? '담김' : '목록에 담기'}
                     </button>
-                    <button style={smallBtn} onClick={() => setKeyword(s.keyword)}>이걸로 쓰기</button>
                   </div>
-                </li>
+                  <div style={{ ...muted, margin: '0.6rem 0 0.3rem' }}>제목 후보 (누르면 이 제목으로 초안 준비)</div>
+                  <ol style={{ paddingLeft: '1.2rem' }}>
+                    {idea.titles.map((t) => (
+                      <li key={t} style={{ marginBottom: '0.25rem' }}>
+                        <button
+                          onClick={() => useForDraft(idea.keyword, t)}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            color: 'var(--foreground)',
+                            cursor: 'pointer',
+                            textAlign: 'left',
+                            fontSize: '0.95rem',
+                            textDecoration: 'underline dotted',
+                          }}
+                        >
+                          {t}
+                        </button>
+                      </li>
+                    ))}
+                  </ol>
+                  {idea.checkSources.length > 0 && (
+                    <>
+                      <div style={{ ...muted, margin: '0.6rem 0 0.3rem' }}>사실 확인처</div>
+                      <ul style={{ paddingLeft: '1.2rem', fontSize: '0.92rem' }}>
+                        {idea.checkSources.map((c) => <li key={c}>{c}</li>)}
+                      </ul>
+                    </>
+                  )}
+                  {idea.experiencePoints.length > 0 && (
+                    <>
+                      <div style={{ ...muted, margin: '0.6rem 0 0.3rem' }}>[내 경험: 직접 쓰기] 포인트</div>
+                      <ul style={{ paddingLeft: '1.2rem', fontSize: '0.92rem' }}>
+                        {idea.experiencePoints.map((c) => <li key={c}>{c}</li>)}
+                      </ul>
+                    </>
+                  )}
+                </div>
               );
             })}
-          </ul>
+            <SourceList sources={ideasSources} />
+            <p style={{ ...muted, marginTop: '0.75rem' }}>
+              제목을 누르면 아래 초안 칸에 채워져요. 공고문 본문을 참고 자료에 붙여 넣으면 그 안에서만 날짜·금액을 써요. AI가 뽑은 후보라 실제 검색량은 네이버 데이터랩 등에서 확인하세요.
+            </p>
+          </div>
         )}
       </div>
 
+      {/* 저장한 키워드 */}
       <div style={box}>
         <span style={label}>내 키워드 목록</span>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.75rem' }}>
-          {keywords.length === 0 && (
-            <span style={{ color: 'var(--text-muted)' }}>아직 없어요. 아래에서 추가해 두면 눌러서 바로 고를 수 있어요.</span>
-          )}
+          {keywords.length === 0 && <span style={muted}>아직 없어요. 추천에서 담거나 아래에서 추가하세요.</span>}
           {keywords.map((k) => (
             <span
               key={k}
@@ -310,7 +415,7 @@ export default function DraftTool() {
               }}
             >
               <button
-                onClick={() => setKeyword(k)}
+                onClick={() => useForDraft(k, '')}
                 style={{ background: 'none', border: 'none', color: 'var(--foreground)', cursor: 'pointer', fontSize: '0.95rem' }}
               >
                 {k}
@@ -331,24 +436,46 @@ export default function DraftTool() {
             placeholder="목록에 넣을 키워드"
             value={newKeyword}
             onChange={(e) => setNewKeyword(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && addKeyword()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                addKeyword(newKeyword);
+                setNewKeyword('');
+              }
+            }}
           />
-          <button style={btn} onClick={addKeyword}>추가</button>
+          <button
+            style={btn}
+            onClick={() => {
+              addKeyword(newKeyword);
+              setNewKeyword('');
+            }}
+          >
+            추가
+          </button>
         </div>
       </div>
 
-      <div style={box}>
-        <label style={label} htmlFor="kw">이번 글 키워드</label>
+      {/* 모드 B: 초안 */}
+      <div style={box} ref={draftFormRef}>
+        <label style={label} htmlFor="kw">초안 만들기: 키워드</label>
         <input
           id="kw"
           style={{ ...input, marginBottom: '1rem' }}
-          placeholder="직접 쓰거나 위 목록에서 누르세요"
+          placeholder="직접 쓰거나 위에서 고르세요"
           value={keyword}
           onChange={(e) => setKeyword(e.target.value)}
         />
+        <label style={label} htmlFor="title">제목 (선택)</label>
+        <input
+          id="title"
+          style={{ ...input, marginBottom: '1rem' }}
+          placeholder="비워 두면 제목 후보 5개 중 첫 번째로 써요"
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+        />
         <label style={label} htmlFor="ref">참고 자료 (선택)</label>
-        <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem', marginBottom: '0.5rem' }}>
-          정부·기관 공고문 내용을 붙여 넣으면 날짜·금액을 그 안에서만 씁니다. 비워 두면 그 자리에 [확인 필요]가 들어가요.
+        <p style={{ ...muted, marginBottom: '0.5rem' }}>
+          공고문·공식 페이지 본문을 붙여 넣으면 그 안에서만 날짜·금액을 써요. 비워 두면 웹 검색으로 공식 기준을 찾고, 확인 안 되는 곳은 [확인 필요]로 남겨요.
         </p>
         <textarea
           id="ref"
@@ -358,24 +485,21 @@ export default function DraftTool() {
           onChange={(e) => setReference(e.target.value)}
         />
         <button style={{ ...btn, width: '100%', opacity: loading ? 0.6 : 1 }} onClick={generate} disabled={loading}>
-          {loading ? '초안 만드는 중… (최대 1분)' : '초안 만들기'}
+          {loading ? '초안 만드는 중… (최대 2분)' : '초안 만들기'}
         </button>
-        {error && <p style={{ color: '#f87171', marginTop: '0.75rem' }}>{error}</p>}
+        {error && <p style={errorText}>{error}</p>}
       </div>
 
       {draft && (
         <>
-          {draft.warnings.length > 0 && (
-            <div style={{ ...box, borderColor: '#f87171' }}>
-              <span style={{ ...label, color: '#f87171' }}>고쳐야 할 표현</span>
-              <ul style={{ paddingLeft: '1.2rem' }}>
-                {draft.warnings.map((w, i) => <li key={i}>{w}</li>)}
-              </ul>
-            </div>
+          {!draft.searched && !reference && (
+            <p style={{ ...muted, color: '#fbbf24', marginBottom: '1rem' }}>
+              이번에는 웹 검색이 안 돼서 날짜·금액을 [확인 필요]로 비워 뒀어요. 공고문 본문을 참고 자료에 넣고 다시 만들면 채워져요.
+            </p>
           )}
 
           <div style={box}>
-            <span style={label}>제목 후보</span>
+            <SectionTitle n={1} text="제목 후보" />
             <ol style={{ paddingLeft: '1.2rem' }}>
               {draft.titles.map((t, i) => (
                 <li key={i} style={{ marginBottom: '0.5rem' }}>
@@ -389,17 +513,49 @@ export default function DraftTool() {
           </div>
 
           <div style={box}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
-              <span style={{ fontWeight: 600 }}>본문 초안</span>
-              <CopyButton text={draft.body} buttonLabel="본문 복사" />
-            </div>
+            <SectionTitle n={2} text="복붙용 본문" right={<CopyButton text={draft.body} buttonLabel="본문 복사" />} />
             <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.8 }}>{draft.body}</div>
+            <SourceList sources={draft.sources} />
           </div>
 
           <div style={box}>
-            <span style={label}>발행 전 확인 목록</span>
+            <SectionTitle n={3} text="해시태그" right={<CopyButton text={draft.hashtags.join(' ')} buttonLabel="전체 복사" />} />
+            <div>{draft.hashtags.join(' ')}</div>
+          </div>
+
+          <div style={box}>
+            <SectionTitle n={4} text="썸네일 이미지 프롬프트" right={<CopyButton text={draft.thumbnailPrompt} />} />
+            <div style={{ marginBottom: '0.5rem' }}>{draft.thumbnailPrompt || '없음'}</div>
+            <p style={muted}>
+              Gemini 앱에 &quot;이 프롬프트로 이미지 만들어줘&quot;와 함께 붙여 넣으면 그림을 만들어 줘요. (사이트에서 바로 그리는 건 무료 API로는 안 돼요)
+            </p>
+          </div>
+
+          <div style={box}>
+            <SectionTitle n={5} text="자동 검수 결과" />
+            <div style={{ fontWeight: 600, marginBottom: '0.3rem' }}>근거 없거나 다른 날짜·금액·조건</div>
+            {draft.review.mismatches.length === 0 ? (
+              <p style={{ marginBottom: '0.75rem' }}>없음</p>
+            ) : (
+              <ul style={{ paddingLeft: '1.2rem', marginBottom: '0.75rem' }}>
+                {draft.review.mismatches.map((m, i) => <li key={i}>{m}</li>)}
+              </ul>
+            )}
+            <div style={{ fontWeight: 600, marginBottom: '0.3rem' }}>과장·약속으로 읽힐 문장</div>
+            {draft.review.exaggerations.length + draft.warnings.length === 0 ? (
+              <p>없음</p>
+            ) : (
+              <ul style={{ paddingLeft: '1.2rem' }}>
+                {draft.review.exaggerations.map((m, i) => <li key={`e${i}`}>{m}</li>)}
+                {draft.warnings.map((m, i) => <li key={`w${i}`} style={{ color: '#f87171' }}>{m}</li>)}
+              </ul>
+            )}
+          </div>
+
+          <div style={box}>
+            <SectionTitle n={6} text="발행 전 체크리스트" />
             <ul style={{ paddingLeft: '1.2rem' }}>
-              {draft.checklist.map((c, i) => <li key={i} style={{ marginBottom: '0.4rem' }}>{c}</li>)}
+              {PUBLISH_CHECKLIST.map((c) => <li key={c} style={{ marginBottom: '0.3rem' }}>{c}</li>)}
             </ul>
           </div>
         </>
