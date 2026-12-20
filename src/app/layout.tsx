@@ -29,8 +29,8 @@ export const metadata: Metadata = {
     description: "매일 성장하는 재테크와 자기계발 인사이트",
   },
   robots: {
-    index: true,
-    follow: true,
+    index: false,
+    follow: false,
   }
 };
 
