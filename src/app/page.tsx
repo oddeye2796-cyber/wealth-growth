@@ -111,6 +111,88 @@ function CopyButton({ text, buttonLabel = '복사' }: { text: string; buttonLabe
   );
 }
 
+function escapeHtml(t: string): string {
+  return t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+const CELL = 'border:1px solid #bbbbbb;padding:6px 10px;';
+
+// 본문의 | 표 | 줄을 실제 표(HTML)로 바꿉니다. 네이버 에디터에 붙이면 표로 들어가게 하려는 것.
+function bodyToHtml(body: string): string {
+  const lines = body.split('\n');
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i].trim();
+    if (line.startsWith('|')) {
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        const raw = lines[i].trim().replace(/^\|/, '').replace(/\|$/, '');
+        const cells = raw.split('|').map((c) => c.trim());
+        if (!cells.every((c) => /^:?-{2,}:?$/.test(c) || c === '')) rows.push(cells);
+        i++;
+      }
+      if (rows.length > 0) {
+        const [head, ...rest] = rows;
+        const th = head.map((c) => `<th style="${CELL}background:#f2f2f2;">${escapeHtml(c)}</th>`).join('');
+        const trs = rest
+          .map((r) => `<tr>${r.map((c) => `<td style="${CELL}">${escapeHtml(c)}</td>`).join('')}</tr>`)
+          .join('');
+        out.push(`<table style="border-collapse:collapse;"><thead><tr>${th}</tr></thead><tbody>${trs}</tbody></table>`);
+      }
+      continue;
+    }
+    out.push(line ? `<p>${escapeHtml(lines[i])}</p>` : '<p><br></p>');
+    i++;
+  }
+  return out.join('');
+}
+
+async function copyRich(html: string, plain: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.write([
+      new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob([plain], { type: 'text/plain' }),
+      }),
+    ]);
+    return true;
+  } catch {
+    // 브라우저가 막으면 화면에 그린 본문을 선택해서 복사합니다.
+    const div = document.createElement('div');
+    div.innerHTML = html;
+    div.style.position = 'fixed';
+    div.style.left = '-9999px';
+    document.body.appendChild(div);
+    const range = document.createRange();
+    range.selectNodeContents(div);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    const ok = document.execCommand('copy');
+    sel?.removeAllRanges();
+    document.body.removeChild(div);
+    return ok;
+  }
+}
+
+function RichCopyButton({ html, plain, buttonLabel }: { html: string; plain: string; buttonLabel: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      style={smallBtn}
+      onClick={async () => {
+        if (await copyRich(html, plain)) {
+          setDone(true);
+          setTimeout(() => setDone(false), 1500);
+        }
+      }}
+    >
+      {done ? '복사됨' : buttonLabel}
+    </button>
+  );
+}
+
 function SectionTitle({ n, text, right }: { n: number; text: string; right?: React.ReactNode }) {
   return (
     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
@@ -560,8 +642,15 @@ export default function DraftTool() {
           </div>
 
           <div style={box}>
-            <SectionTitle n={2} text="복붙용 본문" right={<CopyButton text={draft.body} buttonLabel="본문 복사" />} />
-            <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.8 }}>{draft.body}</div>
+            <SectionTitle
+              n={2}
+              text="복붙용 본문"
+              right={<RichCopyButton html={bodyToHtml(draft.body)} plain={draft.body} buttonLabel="본문 복사 (표 포함)" />}
+            />
+            <p style={{ ...muted, marginBottom: '0.75rem' }}>
+              네이버 에디터에 그대로 붙여 넣으면 표가 표로 들어가요. 표가 깨지면 알려 주세요.
+            </p>
+            <div className="draft-body" style={{ lineHeight: 1.8 }} dangerouslySetInnerHTML={{ __html: bodyToHtml(draft.body) }} />
             <SourceList sources={draft.sources} />
           </div>
 

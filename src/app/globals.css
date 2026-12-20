@@ -363,3 +363,7 @@ a:hover {
     opacity: .5;
   }
 }
+
+/* 초안 도구: 본문 미리보기 표 */
+.draft-body table { margin: 0.75rem 0; }
+.draft-body th { color: #111; }
