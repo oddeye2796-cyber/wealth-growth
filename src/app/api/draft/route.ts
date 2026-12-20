@@ -59,8 +59,8 @@ ${COMMON_RULES}
 
 # 할 일 (모드 A: 키워드 추천)
 오늘 날짜: ${todayKst()}
-${topic ? `형이 원하는 주제 방향: ${topic}\n` : ''}오늘 날짜 기준으로 월 검색량이 수백~수천 수준일 만한 세부 키워드 3가지를 추천한다.
-- 비율: 일상/생활(생활 제도·일반 정부 지원사업 공개 공고) 2개, IT/컴퓨터(스마트공장·AI 바우처·업무 자동화 등) 1개
+${topic ? `형이 원하는 주제 방향: ${topic}\n` : ''}오늘 날짜 기준으로 월 검색량이 수백~수천 수준일 만한 세부 키워드 8가지를 추천한다.
+- 비율: 일상/생활(생활 제도·일반 정부 지원사업 공개 공고) 5개, IT/컴퓨터(스마트공장·AI 바우처·업무 자동화 등) 3개
 - 제외: 재테크 일반, 개별 종목/수익률 추천, 과장형 이슈 키워드
 - 아래 이미 다룬 키워드와 같거나 비슷한 주제는 제외:
 ${exclude.length ? exclude.map((k) => `  - ${k}`).join('\n') : '  - (없음)'}
@@ -102,8 +102,8 @@ ${list}
 
 # 할 일
 오늘 날짜: ${todayKst()}
-${topic ? `형이 원하는 주제 방향: ${topic}\n` : ''}위 기사에 실제로 나온 사업·제도만 바탕으로, 사람들이 네이버에서 검색할 만한 세부 키워드 후보 8개를 뽑는다.
-- 일상/생활(생활 제도·일반 정부 지원사업 공개 공고) 5개, IT/컴퓨터(스마트공장·AI 바우처·업무 자동화 등) 3개
+${topic ? `형이 원하는 주제 방향: ${topic}\n` : ''}위 기사에 실제로 나온 사업·제도만 바탕으로, 사람들이 네이버에서 검색할 만한 세부 키워드 후보 11개를 뽑는다.
+- 일상/생활(생활 제도·일반 정부 지원사업 공개 공고) 7개, IT/컴퓨터(스마트공장·AI 바우처·업무 자동화 등) 4개
 - 키워드는 2~4단어 검색어 형태 (예: "청년 월세 지원 신청 방법")
 - 제외: 재테크 일반, 개별 종목/수익률, 과장형 이슈, 기사에 근거가 없는 주제
 - 아래 이미 다룬 키워드와 같거나 비슷한 주제는 제외:
@@ -143,7 +143,7 @@ async function recommendWithNaver(topic: string, exclude: string[]) {
 
   const result = await generateJson(buildNaverKeywordPrompt(news.slice(0, 50), topic, exclude), { search: false });
   if ('error' in result) return { error: result.error, status: result.status };
-  const candidates = parseKeywords(result.text, 8);
+  const candidates = parseKeywords(result.text, 12);
   if (candidates.length === 0) return { error: '추천을 읽지 못했어요. 한 번 더 눌러 주세요.', status: 502 };
 
   const counts = await Promise.all(candidates.map((c) => blogCount(c.keyword)));
@@ -158,8 +158,8 @@ async function recommendWithNaver(topic: string, exclude: string[]) {
   });
 
   const isIt = (c: KeywordIdea) => c.category.includes('IT');
-  const life = candidates.filter((c) => !isIt(c)).sort((a, b) => score(b) - score(a)).slice(0, 2);
-  const it = candidates.filter(isIt).sort((a, b) => score(b) - score(a)).slice(0, 1);
+  const life = candidates.filter((c) => !isIt(c)).sort((a, b) => score(b) - score(a)).slice(0, 5);
+  const it = candidates.filter(isIt).sort((a, b) => score(b) - score(a)).slice(0, 3);
   return { keywords: [...life, ...it] };
 }
 
@@ -306,7 +306,7 @@ export async function POST(request: Request) {
     if ('error' in result) {
       return Response.json({ error: result.error }, { status: result.status });
     }
-    const keywords = parseKeywords(result.text);
+    const keywords = parseKeywords(result.text, 8);
     if (keywords.length === 0) {
       return Response.json({ error: '추천을 읽지 못했어요. 한 번 더 눌러 주세요.' }, { status: 502 });
     }

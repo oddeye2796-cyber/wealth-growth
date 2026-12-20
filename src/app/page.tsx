@@ -321,7 +321,7 @@ export default function DraftTool() {
       <div style={box}>
         <label style={label} htmlFor="topic">오늘 키워드 추천 받기</label>
         <p style={{ ...muted, marginBottom: '0.5rem' }}>
-          네이버 최신 뉴스에서 후보를 뽑고, 블로그 글 수(경쟁)와 검색 추세로 순위를 매겨 일상/생활 2개, IT/컴퓨터 1개를 골라요. 이미 추천받았거나 목록에 있는 키워드는 빼요. 원하는 방향이 있으면 적어 주세요(비워도 돼요).
+          네이버 최신 뉴스에서 후보를 뽑고, 블로그 글 수(경쟁)와 검색 추세로 순위를 매겨 일상/생활 5개, IT/컴퓨터 3개를 보여 줘요. 위에 있을수록 경쟁이 적고 검색이 느는 키워드예요. 이미 추천받았거나 목록에 있는 키워드는 빼요. 원하는 방향이 있으면 적어 주세요(비워도 돼요).
         </p>
         <div style={{ display: 'flex', gap: '0.5rem' }}>
           <input
