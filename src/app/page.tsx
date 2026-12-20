@@ -223,7 +223,7 @@ export default function DraftTool() {
     saveKeywords([...keywords, v]);
   }
 
-  function useForDraft(k: string, t: string) {
+  function pickForDraft(k: string, t: string) {
     setKeyword(k);
     setTitle(t);
     draftFormRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -353,7 +353,7 @@ export default function DraftTool() {
                     {idea.titles.map((t) => (
                       <li key={t} style={{ marginBottom: '0.25rem' }}>
                         <button
-                          onClick={() => useForDraft(idea.keyword, t)}
+                          onClick={() => pickForDraft(idea.keyword, t)}
                           style={{
                             background: 'none',
                             border: 'none',
@@ -415,7 +415,7 @@ export default function DraftTool() {
               }}
             >
               <button
-                onClick={() => useForDraft(k, '')}
+                onClick={() => pickForDraft(k, '')}
                 style={{ background: 'none', border: 'none', color: 'var(--foreground)', cursor: 'pointer', fontSize: '0.95rem' }}
               >
                 {k}
