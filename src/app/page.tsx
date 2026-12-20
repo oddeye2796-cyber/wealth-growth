@@ -84,6 +84,11 @@ export default function DraftTool() {
   const [keyword, setKeyword] = useState('');
   const [reference, setReference] = useState('');
 
+  const [topic, setTopic] = useState('');
+  const [suggestions, setSuggestions] = useState<{ keyword: string; why: string }[]>([]);
+  const [kwLoading, setKwLoading] = useState(false);
+  const [kwError, setKwError] = useState('');
+
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -137,6 +142,36 @@ export default function DraftTool() {
     if (!k || keywords.includes(k)) return;
     saveKeywords([...keywords, k]);
     setNewKeyword('');
+  }
+
+  async function recommend() {
+    if (!topic.trim()) {
+      setKwError('주제를 입력해 주세요.');
+      return;
+    }
+    setKwError('');
+    setSuggestions([]);
+    setKwLoading(true);
+    try {
+      const res = await fetch('/api/draft', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password, mode: 'keywords', topic }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        lock();
+        setError('비밀번호가 바뀌었어요. 다시 입력해 주세요.');
+      } else if (!res.ok) {
+        setKwError(data.error || '추천을 받지 못했어요.');
+      } else {
+        setSuggestions(Array.isArray(data.keywords) ? data.keywords : []);
+      }
+    } catch {
+      setKwError('연결이 끊겼어요. 다시 눌러 주세요.');
+    } finally {
+      setKwLoading(false);
+    }
   }
 
   async function generate() {
@@ -197,6 +232,62 @@ export default function DraftTool() {
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
         <h1 style={{ fontSize: '1.5rem' }}>네이버 블로그 초안 도구</h1>
         <button style={smallBtn} onClick={lock}>잠그기</button>
+      </div>
+
+      <div style={box}>
+        <label style={label} htmlFor="topic">키워드 추천 받기</label>
+        <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem', marginBottom: '0.5rem' }}>
+          주제를 넣으면 후보 10개가 나와요. AI가 뽑은 후보라 실제 검색량은 네이버 데이터랩 등에서 확인하고 고르세요.
+        </p>
+        <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.75rem' }}>
+          <input
+            id="topic"
+            style={input}
+            placeholder="예: 청년 지원금, 연말정산"
+            value={topic}
+            onChange={(e) => setTopic(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && !kwLoading && recommend()}
+          />
+          <button style={{ ...btn, opacity: kwLoading ? 0.6 : 1 }} onClick={recommend} disabled={kwLoading}>
+            {kwLoading ? '찾는 중…' : '추천 받기'}
+          </button>
+        </div>
+        {kwError && <p style={{ color: '#f87171', marginBottom: '0.5rem' }}>{kwError}</p>}
+        {suggestions.length > 0 && (
+          <ul style={{ listStyle: 'none' }}>
+            {suggestions.map((s) => {
+              const saved = keywords.includes(s.keyword);
+              return (
+                <li
+                  key={s.keyword}
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    gap: '0.75rem',
+                    alignItems: 'center',
+                    padding: '0.5rem 0',
+                    borderTop: '1px solid var(--card-border)',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 600 }}>{s.keyword}</div>
+                    {s.why && <div style={{ color: 'var(--text-muted)', fontSize: '0.88rem' }}>{s.why}</div>}
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.4rem' }}>
+                    <button
+                      style={smallBtn}
+                      disabled={saved}
+                      onClick={() => saveKeywords([...keywords, s.keyword])}
+                    >
+                      {saved ? '담김' : '목록에 담기'}
+                    </button>
+                    <button style={smallBtn} onClick={() => setKeyword(s.keyword)}>이걸로 쓰기</button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </div>
 
       <div style={box}>
