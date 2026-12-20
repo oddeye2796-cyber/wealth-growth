@@ -235,6 +235,7 @@ export default function DraftTool() {
   const [ideas, setIdeas] = useState<KeywordIdea[]>([]);
   const [ideasSearched, setIdeasSearched] = useState(true);
   const [ideasBasis, setIdeasBasis] = useState('');
+  const [naverError, setNaverError] = useState('');
   const [ideasSources, setIdeasSources] = useState<Source[]>([]);
   const [kwLoading, setKwLoading] = useState(false);
   const [kwError, setKwError] = useState('');
@@ -334,6 +335,7 @@ export default function DraftTool() {
         setIdeas(list);
         setIdeasSearched(Boolean(data.searched));
         setIdeasBasis(typeof data.basis === 'string' ? data.basis : '');
+        setNaverError(typeof data.naverError === 'string' ? data.naverError : '');
         setIdeasSources(Array.isArray(data.sources) ? data.sources : []);
         saveHistory([...history, ...list.map((i) => i.keyword)]);
       } else if (res.status !== 401) {
@@ -430,6 +432,12 @@ export default function DraftTool() {
             {ideasBasis === 'gemini-fallback' && (
               <p style={{ ...muted, color: '#fbbf24', marginBottom: '0.75rem' }}>
                 네이버 뉴스를 가져오지 못해서 이번엔 Gemini만으로 뽑았어요. 네이버 키가 맞는지 확인해 주세요.
+                {naverError && (
+                  <>
+                    <br />
+                    네이버가 알려 준 이유: {naverError}
+                  </>
+                )}
               </p>
             )}
             {ideasBasis !== 'naver' && !ideasSearched && (

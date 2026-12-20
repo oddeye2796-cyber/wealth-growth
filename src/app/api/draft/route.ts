@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'crypto';
 import { generateJson, type Source } from '@/lib/draftModel';
-import { naverReady, searchNews, blogCount, trends, type NewsItem, type Trend } from '@/lib/naver';
+import { naverReady, naverLastError, searchNews, blogCount, trends, type NewsItem, type Trend } from '@/lib/naver';
 
 // AI 응답(웹 검색 포함)을 기다리는 최대 시간 (초)
 export const maxDuration = 120;
@@ -313,6 +313,7 @@ export async function POST(request: Request) {
     return Response.json({
       keywords,
       basis: naverReady() ? 'gemini-fallback' : 'gemini-no-naver-key',
+      naverError: naverReady() ? naverLastError() : '',
       searched: result.searched,
       sources: result.sources,
     });

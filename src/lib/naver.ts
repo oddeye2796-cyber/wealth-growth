@@ -4,9 +4,15 @@ export type NewsItem = { title: string; summary: string; link: string; date: str
 export type Trend = 'up' | 'flat' | 'down' | 'unknown';
 
 function keys(): { id: string; secret: string } | null {
-  const id = process.env.NAVER_CLIENT_ID;
-  const secret = process.env.NAVER_CLIENT_SECRET;
+  const id = process.env.NAVER_CLIENT_ID?.trim();
+  const secret = process.env.NAVER_CLIENT_SECRET?.trim();
   return id && secret ? { id, secret } : null;
+}
+
+// 마지막으로 네이버가 거절한 이유 (키 값은 들어가지 않음)
+let lastError = '';
+export function naverLastError(): string {
+  return lastError;
 }
 
 export function naverReady(): boolean {
@@ -35,7 +41,11 @@ export async function searchNews(query: string, display = 10): Promise<NewsItem[
   const url = `https://openapi.naver.com/v1/search/news.json?query=${encodeURIComponent(query)}&display=${display}&sort=date`;
   try {
     const res = await fetch(url, { headers: headers(k) });
-    if (!res.ok) return [];
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { errorMessage?: string; errorCode?: string };
+      lastError = `뉴스 검색 ${res.status}${body.errorCode ? ` (${body.errorCode})` : ''}: ${body.errorMessage ?? '이유 없음'}`;
+      return [];
+    }
     const data = (await res.json()) as {
       items?: { title?: string; description?: string; originallink?: string; link?: string; pubDate?: string }[];
     };
@@ -45,7 +55,8 @@ export async function searchNews(query: string, display = 10): Promise<NewsItem[
       link: i.originallink || i.link || '',
       date: i.pubDate ? new Date(i.pubDate).toISOString().slice(0, 10) : '',
     }));
-  } catch {
+  } catch (e) {
+    lastError = `뉴스 검색 연결 실패: ${e instanceof Error ? e.message : '알 수 없음'}`;
     return [];
   }
 }
