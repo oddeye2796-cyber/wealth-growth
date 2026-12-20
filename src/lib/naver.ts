@@ -1,9 +1,10 @@
-// 네이버 오픈API (검색·데이터랩) 호출. 키는 Vercel 환경변수 NAVER_CLIENT_ID, NAVER_CLIENT_SECRET.
+// 네이버 검색·데이터랩 호출. 키는 Vercel 환경변수 NAVER_CLIENT_ID, NAVER_CLIENT_SECRET.
+// 네이버클라우드 NAVER API HUB 키를 먼저 쓰고, 안 되면 예전 개발자센터(openapi.naver.com) 방식으로 시도합니다.
 
 export type NewsItem = { title: string; summary: string; link: string; date: string };
 export type Trend = 'up' | 'flat' | 'down' | 'unknown';
 
-function keys(): { id: string; secret: string } | null {
+function keys(): Key | null {
   const id = process.env.NAVER_CLIENT_ID?.trim();
   const secret = process.env.NAVER_CLIENT_SECRET?.trim();
   return id && secret ? { id, secret } : null;
@@ -19,8 +20,61 @@ export function naverReady(): boolean {
   return keys() !== null;
 }
 
-function headers(k: { id: string; secret: string }) {
-  return { 'X-Naver-Client-Id': k.id, 'X-Naver-Client-Secret': k.secret };
+type Key = { id: string; secret: string };
+
+const HUB = 'https://naverapihub.apigw.ntruss.com';
+const LEGACY = 'https://openapi.naver.com';
+
+// 경로: 'news' | 'blog' | 'trend'
+const PATHS = {
+  news: { hub: '/search/v1/news', legacy: '/v1/search/news.json' },
+  blog: { hub: '/search/v1/blog', legacy: '/v1/search/blog.json' },
+  trend: { hub: '/search-trend/v1/search', legacy: '/v1/datalab/search' },
+};
+
+// 한 번 통한 방식을 기억해 둡니다.
+let preferred: 'hub' | 'legacy' | null = null;
+
+async function naverFetch(
+  k: Key,
+  kind: keyof typeof PATHS,
+  query: string,
+  init?: { method: 'POST'; body: string },
+): Promise<Response> {
+  const order: ('hub' | 'legacy')[] = preferred === 'legacy' ? ['legacy', 'hub'] : ['hub', 'legacy'];
+  let first: Response | null = null;
+  for (const way of order) {
+    const url = (way === 'hub' ? HUB + PATHS[kind].hub : LEGACY + PATHS[kind].legacy) + query;
+    const auth =
+      way === 'hub'
+        ? { 'X-NCP-APIGW-API-KEY-ID': k.id, 'X-NCP-APIGW-API-KEY': k.secret }
+        : { 'X-Naver-Client-Id': k.id, 'X-Naver-Client-Secret': k.secret };
+    const res = await fetch(url, {
+      method: init?.method ?? 'GET',
+      headers: init ? { ...auth, 'Content-Type': 'application/json' } : auth,
+      body: init?.body,
+    });
+    if (res.ok) {
+      preferred = way;
+      return res;
+    }
+    // 인증·권한 문제일 때만 다른 방식을 시도합니다.
+    if (res.status !== 401 && res.status !== 403) return res;
+    if (!first) first = res;
+  }
+  // 둘 다 안 되면 첫 번째(API HUB) 거절 사유를 돌려줍니다.
+  return first as Response;
+}
+
+async function errorText(label: string, res: Response): Promise<string> {
+  const body = (await res.json().catch(() => ({}))) as {
+    errorMessage?: string;
+    errorCode?: string;
+    error?: { errorCode?: string; message?: string };
+  };
+  const code = body.errorCode ?? body.error?.errorCode;
+  const msg = body.errorMessage ?? body.error?.message ?? '이유 없음';
+  return `${label} ${res.status}${code ? ` (${code})` : ''}: ${msg}`;
 }
 
 function clean(s: string): string {
@@ -38,12 +92,10 @@ function clean(s: string): string {
 export async function searchNews(query: string, display = 10): Promise<NewsItem[]> {
   const k = keys();
   if (!k) return [];
-  const url = `https://openapi.naver.com/v1/search/news.json?query=${encodeURIComponent(query)}&display=${display}&sort=date`;
   try {
-    const res = await fetch(url, { headers: headers(k) });
+    const res = await naverFetch(k, 'news', `?query=${encodeURIComponent(query)}&display=${display}&sort=date`);
     if (!res.ok) {
-      const body = (await res.json().catch(() => ({}))) as { errorMessage?: string; errorCode?: string };
-      lastError = `뉴스 검색 ${res.status}${body.errorCode ? ` (${body.errorCode})` : ''}: ${body.errorMessage ?? '이유 없음'}`;
+      lastError = await errorText('뉴스 검색', res);
       return [];
     }
     const data = (await res.json()) as {
@@ -65,9 +117,8 @@ export async function searchNews(query: string, display = 10): Promise<NewsItem[
 export async function blogCount(query: string): Promise<number | null> {
   const k = keys();
   if (!k) return null;
-  const url = `https://openapi.naver.com/v1/search/blog.json?query=${encodeURIComponent(query)}&display=1`;
   try {
-    const res = await fetch(url, { headers: headers(k) });
+    const res = await naverFetch(k, 'blog', `?query=${encodeURIComponent(query)}&display=1`);
     if (!res.ok) return null;
     const data = (await res.json()) as { total?: number };
     return typeof data.total === 'number' ? data.total : null;
@@ -96,9 +147,8 @@ export async function trends(words: string[]): Promise<Record<string, Trend>> {
   for (let i = 0; i < words.length; i += 5) {
     const group = words.slice(i, i + 5);
     try {
-      const res = await fetch('https://openapi.naver.com/v1/datalab/search', {
+      const res = await naverFetch(k, 'trend', '', {
         method: 'POST',
-        headers: { ...headers(k), 'Content-Type': 'application/json' },
         body: JSON.stringify({
           startDate: fmt(start),
           endDate: fmt(end),
