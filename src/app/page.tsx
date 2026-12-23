@@ -18,11 +18,12 @@ type Draft = {
   body: string;
   hashtags: string[];
   thumbnailPrompt: string;
-  review: { mismatches: string[]; exaggerations: string[] };
+  review: { mismatches: string[]; exaggerations: string[]; autoFixed: string[]; uncited: string[] };
   warnings: string[];
-  searched: boolean;
-  sources: Source[];
+  sources: EvidenceSource[];
+  evidenceCount: number;
 };
+type EvidenceSource = { n: number; kind: string; title: string; url: string; date: string; used: boolean };
 
 const PW_KEY = 'draftTool.password';
 const KW_KEY = 'draftTool.keywords';
@@ -36,6 +37,9 @@ const TREND_LABEL: Record<string, string> = {
 };
 
 const PUBLISH_CHECKLIST = [
+  '본문의 [번호]마다 근거 자료 링크를 열어 숫자·날짜·대상·조건이 실제로 그렇게 적혀 있는지 확인 (뉴스는 공고문 원문으로 한 번 더)',
+  '"근거 번호 없는 문장"에 나온 문장은 공식 자료로 확인하거나 지우기',
+  '[확인 필요] 자리는 공고문 원문을 보고 직접 채우거나 문장을 지우기',
   '줄간격 180 적용, 모바일 미리보기 확인',
   'Ctrl+F로 [확인 필요], [내 경험: 직접 쓰기] 남은 곳 없는지 확인',
   '공고문·공식 페이지 실제 화면 캡처 1장 이상 넣기',
@@ -218,6 +222,57 @@ function SourceList({ sources }: { sources: Source[] }) {
           </li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+function EvidenceList({ sources }: { sources: EvidenceSource[] }) {
+  if (sources.length === 0) return null;
+  const used = sources.filter((s) => s.used);
+  const unused = sources.filter((s) => !s.used);
+  const row = (s: EvidenceSource) => (
+    <li key={s.n} style={{ marginBottom: '0.2rem' }}>
+      [{s.n}] <span style={muted}>({s.kind}{s.date ? `, ${s.date}` : ''})</span>{' '}
+      {s.url ? (
+        <a href={s.url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--primary-hover)' }}>
+          {s.title}
+        </a>
+      ) : (
+        s.title
+      )}
+    </li>
+  );
+  return (
+    <div style={{ marginTop: '1rem' }}>
+      <div style={{ fontWeight: 600, marginBottom: '0.3rem' }}>본문에 쓴 근거 자료</div>
+      {used.length === 0 ? (
+        <p style={muted}>본문에 근거 번호가 하나도 없어요. 사실 문장은 모두 확인이 필요해요.</p>
+      ) : (
+        <ul style={{ listStyle: 'none', fontSize: '0.9rem' }}>{used.map(row)}</ul>
+      )}
+      {unused.length > 0 && (
+        <details style={{ marginTop: '0.5rem' }}>
+          <summary style={{ ...muted, cursor: 'pointer' }}>가져왔지만 본문에 안 쓴 자료 {unused.length}개</summary>
+          <ul style={{ listStyle: 'none', fontSize: '0.9rem', marginTop: '0.3rem' }}>{unused.map(row)}</ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function ReviewList({ title, items, warn }: { title: string; items: string[]; warn?: boolean }) {
+  return (
+    <div style={{ marginBottom: '0.75rem' }}>
+      <div style={{ fontWeight: 600, marginBottom: '0.3rem' }}>{title}</div>
+      {items.length === 0 ? (
+        <p>없음</p>
+      ) : (
+        <ul style={{ paddingLeft: '1.2rem' }}>
+          {items.map((m, i) => (
+            <li key={i} style={warn ? { color: '#fbbf24' } : undefined}>{m}</li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -612,7 +667,7 @@ export default function DraftTool() {
         />
         <label style={label} htmlFor="ref">참고 자료 (선택)</label>
         <p style={{ ...muted, marginBottom: '0.5rem' }}>
-          공고문·공식 페이지 본문을 붙여 넣으면 그 안에서만 날짜·금액을 써요. 비워 두면 웹 검색으로 공식 기준을 찾고, 확인 안 되는 곳은 [확인 필요]로 남겨요.
+          공고문·공식 페이지 본문을 붙여 넣으면 가장 정확해요. 비워 두면 네이버 웹문서(공공기관 우선)·뉴스 검색 결과만 근거로 쓰고, 근거에 없는 내용은 [확인 필요]로 남겨요.
         </p>
         <textarea
           id="ref"
@@ -629,9 +684,9 @@ export default function DraftTool() {
 
       {draft && (
         <>
-          {!draft.searched && !reference && (
+          {draft.evidenceCount === 0 && (
             <p style={{ ...muted, color: '#fbbf24', marginBottom: '1rem' }}>
-              이번에는 웹 검색이 안 돼서 날짜·금액을 [확인 필요]로 비워 뒀어요. 공고문 본문을 참고 자료에 넣고 다시 만들면 채워져요.
+              근거 자료를 하나도 못 가져와서 사실은 모두 [확인 필요]로 비웠어요. 공고문 본문을 참고 자료에 넣고 다시 만들어 주세요.
             </p>
           )}
 
@@ -659,7 +714,7 @@ export default function DraftTool() {
               네이버 에디터에 그대로 붙여 넣으면 표가 표로 들어가요. 표가 깨지면 알려 주세요.
             </p>
             <div className="draft-body" style={{ lineHeight: 1.8 }} dangerouslySetInnerHTML={{ __html: bodyToHtml(draft.body) }} />
-            <SourceList sources={draft.sources} />
+            <EvidenceList sources={draft.sources} />
           </div>
 
           <div style={box}>
@@ -677,23 +732,17 @@ export default function DraftTool() {
 
           <div style={box}>
             <SectionTitle n={5} text="자동 검수 결과" />
-            <div style={{ fontWeight: 600, marginBottom: '0.3rem' }}>근거 없거나 다른 날짜·금액·조건</div>
-            {draft.review.mismatches.length === 0 ? (
-              <p style={{ marginBottom: '0.75rem' }}>없음</p>
-            ) : (
-              <ul style={{ paddingLeft: '1.2rem', marginBottom: '0.75rem' }}>
-                {draft.review.mismatches.map((m, i) => <li key={i}>{m}</li>)}
-              </ul>
-            )}
-            <div style={{ fontWeight: 600, marginBottom: '0.3rem' }}>과장·약속으로 읽힐 문장</div>
-            {draft.review.exaggerations.length + draft.warnings.length === 0 ? (
-              <p>없음</p>
-            ) : (
-              <ul style={{ paddingLeft: '1.2rem' }}>
-                {draft.review.exaggerations.map((m, i) => <li key={`e${i}`}>{m}</li>)}
-                {draft.warnings.map((m, i) => <li key={`w${i}`} style={{ color: '#f87171' }}>{m}</li>)}
-              </ul>
-            )}
+            <ReviewList title="근거 자료에 없어서 [확인 필요]로 바꾼 것" items={draft.review.autoFixed} />
+            <ReviewList title="근거 번호 없는 문장 (발행 전 꼭 확인)" items={draft.review.uncited} warn />
+            <ReviewList title="자료가 부족하거나 자료끼리 다른 점" items={draft.review.mismatches} />
+            <ReviewList
+              title="과장·약속으로 읽힐 문장"
+              items={[...draft.review.exaggerations, ...draft.warnings]}
+              warn
+            />
+            <p style={{ ...muted, marginTop: '0.5rem' }}>
+              숫자·날짜·금액은 사이트가 근거 자료와 글자 그대로 맞춰 봤어요. 문장 뜻이 자료와 맞는지까지는 기계로 다 못 잡으니, 아래 체크리스트대로 링크를 열어 확인해 주세요.
+            </p>
           </div>
 
           <div style={box}>

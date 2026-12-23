@@ -29,6 +29,7 @@ const LEGACY = 'https://openapi.naver.com';
 const PATHS = {
   news: { hub: '/search/v1/news', legacy: '/v1/search/news.json' },
   blog: { hub: '/search/v1/blog', legacy: '/v1/search/blog.json' },
+  web: { hub: '/search/v1/webkr', legacy: '/v1/search/webkr.json' },
   trend: { hub: '/search-trend/v1/search', legacy: '/v1/datalab/search' },
 };
 
@@ -109,6 +110,47 @@ export async function searchNews(query: string, display = 10): Promise<NewsItem[
     }));
   } catch (e) {
     lastError = `뉴스 검색 연결 실패: ${e instanceof Error ? e.message : '알 수 없음'}`;
+    return [];
+  }
+}
+
+export type WebItem = { title: string; summary: string; link: string };
+
+/** 웹문서 검색 (정부·공공기관 누리집을 찾는 데 씀) */
+export async function searchWeb(query: string, display = 10): Promise<WebItem[]> {
+  const k = keys();
+  if (!k) return [];
+  try {
+    const res = await naverFetch(k, 'web', `?query=${encodeURIComponent(query)}&display=${display}`);
+    if (!res.ok) return [];
+    const data = (await res.json()) as { items?: { title?: string; description?: string; link?: string }[] };
+    return (data.items ?? []).map((i) => ({
+      title: clean(i.title ?? ''),
+      summary: clean(i.description ?? ''),
+      link: i.link ?? '',
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/** 뉴스 검색 (정확도순 또는 최신순) */
+export async function searchNewsSorted(query: string, display: number, sort: 'sim' | 'date'): Promise<NewsItem[]> {
+  const k = keys();
+  if (!k) return [];
+  try {
+    const res = await naverFetch(k, 'news', `?query=${encodeURIComponent(query)}&display=${display}&sort=${sort}`);
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      items?: { title?: string; description?: string; originallink?: string; link?: string; pubDate?: string }[];
+    };
+    return (data.items ?? []).map((i) => ({
+      title: clean(i.title ?? ''),
+      summary: clean(i.description ?? ''),
+      link: i.originallink || i.link || '',
+      date: i.pubDate ? new Date(i.pubDate).toISOString().slice(0, 10) : '',
+    }));
+  } catch {
     return [];
   }
 }

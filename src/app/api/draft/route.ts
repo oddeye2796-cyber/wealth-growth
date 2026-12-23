@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'crypto';
-import { generateJson, type Source } from '@/lib/draftModel';
+import { generateJson } from '@/lib/draftModel';
+import { gatherEvidence, evidenceBlock, verifyBody, sourceFooter, type Evidence } from '@/lib/evidence';
 import { naverReady, naverLastError, searchNews, blogCount, trends, type NewsItem, type Trend } from '@/lib/naver';
 
 // AI 응답(웹 검색 포함)을 기다리는 최대 시간 (초)
@@ -181,51 +182,53 @@ function parseKeywords(text: string, max = 3): KeywordIdea[] {
 
 // ───────── 모드 B: 초안 ─────────
 
-function buildDraftPrompt(keyword: string, title: string, reference: string, searchable: boolean): string {
-  const factRule = reference
-    ? `참고 자료가 아래에 있다. 날짜·금액·조건·기관명은 이 자료에서 확인되는 것만 쓴다.
-<<<
-${reference}
->>>`
-    : searchable
-      ? '참고 자료가 없으니 웹 검색으로 최신 공식 기준(정부·공공기관 공고, 공식 누리집)을 찾아 채운다.'
-      : '참고 자료가 없고 웹 검색도 못 쓴다. 날짜·금액·비율·조건은 쓰지 말고 그 자리에 [확인 필요]라고 적는다.';
+function buildDraftPrompt(keyword: string, title: string, ev: Evidence[]): string {
+  const sources = ev.length
+    ? `# 근거 자료 (이 목록 밖의 사실은 쓰지 않는다)\n${evidenceBlock(ev)}`
+    : '# 근거 자료\n없음. 사실(대상·조건·기간·금액·기관명 등)은 하나도 쓰지 말고 [확인 필요]로 비운다.';
 
   return `# 역할
 너는 네이버 블로그(일상/생활, IT/컴퓨터 분야)의 공개 정부 지원사업 공고·생활 제도 해설 글을 작성하는 편집 보조자다.
 ${COMMON_RULES}
 
+# 가장 중요한 규칙: 지어내지 않는다
+- 사실은 아래 "근거 자료"에 적힌 것만 쓴다. 네가 원래 알던 지식으로 제도 이름·대상·조건·기간·금액·비율·기관명·공고 번호를 채우지 않는다.
+- 사실이 들어간 문장은 문장 끝에 근거 번호를 붙인다. 예: "신청은 1월 2일부터예요[3]." 표는 줄 끝에 붙인다.
+- 근거 자료에 없거나 자료끼리 다르면 그 자리를 [확인 필요]로 비운다. 짐작해서 채우지 않는다.
+- 따옴표 인용은 근거 자료에 글자 그대로 있을 때만 쓴다.
+- 자료가 적으면 글이 짧아도 된다. 분량을 채우려고 지어내지 않는다.
+- 근거 번호가 없는 문장은 안내·권유("공고문에서 꼭 확인해 보세요")만 쓴다.
+
 # 입력
 핵심 키워드: ${keyword}
 ${title ? `선택된 제목: ${title}` : '선택된 제목: 없음 (제목 후보 5개를 만들고 첫 번째 제목으로 본문을 쓴다)'}
 오늘 날짜: ${todayKst()}
-${factRule}
+
+${sources}
 
 # 할 일 (모드 B)
 되묻지 말고 아래를 한 번에 만든다.
 
 1. titles: ${title ? '선택된 제목을 첫 번째로 두고, 대안 4개를 더해 5개' : '제목 후보 5개'}
-- 핵심 키워드를 제목 앞부분에, 30자 안팎, 글에서 실제로 답할 수 있는 내용만 약속
+- 핵심 키워드를 제목 앞부분에, 30자 안팎, 근거 자료로 실제 답할 수 있는 내용만 약속
 
-2. body: 복붙용 본문 초안 (네이버 모바일 최적화, 1,500~2,500자)
+2. body: 복붙용 본문 초안 (네이버 모바일 최적화, 근거가 충분하면 1,500자 안팎, 부족하면 더 짧게)
 - #, * 같은 마크다운 기호는 쓰지 않는다. 단, 조건·일정·한도 정리는 마크다운 표(| |)를 쓴다
 - 어조: 친근하고 읽기 쉬운 구어체(~해요, ~거든요, ~해보세요)
-- 첫 문단에서 검색한 사람의 질문에 바로 답한다 (일정, 대상, 핵심 변경점 등)
-- 소제목은 "■ " 기호로 3~4개
-- 항목 나열은 "- 항목: 내용" 형식
+- 첫 문단에서 검색한 사람의 질문에 근거 자료로 답한다
+- 소제목은 "■ " 기호로 3~4개, 항목 나열은 "- 항목: 내용" 형식
 - 한 문장은 짧게, 2~3문장마다 빈 줄
-- 웹 검색이나 참고 자료로도 확인되지 않는 가변 수치·미공고 사항만 [확인 필요]로 표시하고, 직전 연도 기준을 쓸 때는 그 연도를 밝힌다
 - 글쓴이의 경력·수익·경험담을 지어내지 말고, 경험이 들어갈 자리 1~2곳은 [내 경험: 직접 쓰기]로 비워 둔다
 - "결론적으로", "다양한 측면에서" 같은 상투적 표현 금지
-- 맨 마지막 줄: "출처: [공식 기관명 / 공고 번호] / 확인일: ${todayKst()}" (공고 번호를 모르면 [확인 필요])
+- 출처 줄은 쓰지 않는다 (근거 번호로 사이트가 자동으로 붙인다)
 
-3. hashtags: 해시태그 10개 (본문 핵심 키워드 + 연관 세부 키워드, # 붙여서)
+3. hashtags: 해시태그 10개 (# 붙여서)
 
 4. thumbnailPrompt: 썸네일 이미지용 영어 프롬프트 한 줄
 - 16:9 horizontal, pure white background, clean minimal vector or isometric illustration, no text, no letters
 
 5. review: 자동 검수 결과
-- mismatches: 참고 자료·공식 검색 결과와 다르거나 근거가 없는 날짜·금액·조건 (없으면 빈 배열)
+- mismatches: 근거 자료끼리 내용이 다르거나, 자료만으로는 확실하지 않아 [확인 필요]로 둔 점 (없으면 빈 배열)
 - exaggerations: 과장이나 약속으로 읽힐 문장 (없으면 빈 배열)
 
 # 출력
@@ -326,13 +329,9 @@ export async function POST(request: Request) {
     return Response.json({ error: '키워드를 입력해 주세요.' }, { status: 400 });
   }
 
-  // 참고 자료가 없을 때만 웹 검색을 켭니다.
-  const wantSearch = !reference;
-  const result = await generateJson(buildDraftPrompt(keyword, title, reference, wantSearch), {
-    search: wantSearch,
-    // 검색이 안 되면 [확인 필요]로 비워 두는 규칙으로 만듭니다.
-    plainPrompt: buildDraftPrompt(keyword, title, reference, false),
-  });
+  // 근거 자료: 형이 붙인 자료 + 네이버 웹문서(공공기관 우선)·뉴스. 이 밖의 사실은 쓰지 않게 합니다.
+  const evidence = await gatherEvidence(keyword, title, reference);
+  const result = await generateJson(buildDraftPrompt(keyword, title, evidence), { search: false });
   if ('error' in result) {
     return Response.json({ error: result.error }, { status: result.status });
   }
@@ -341,11 +340,20 @@ export async function POST(request: Request) {
     return Response.json({ error: '초안을 읽지 못했어요. 한 번 더 눌러 주세요.' }, { status: 502 });
   }
 
-  const sources: Source[] = result.sources;
+  // 본문의 숫자·날짜·금액을 근거 자료와 대조하고, 없는 건 [확인 필요]로 바꿉니다.
+  const checked = verifyBody(draft.body, evidence);
+  const body = `${checked.body}\n\n${sourceFooter(evidence, checked.usedSources, todayKst())}`;
+
   return Response.json({
     ...draft,
-    searched: result.searched,
-    sources,
-    warnings: findBanned(draft.titles.join('\n') + '\n' + draft.body),
+    body,
+    review: {
+      ...draft.review,
+      autoFixed: checked.autoFixed,
+      uncited: checked.uncited,
+    },
+    sources: evidence.map((e) => ({ n: e.n, kind: e.kind, title: e.title, url: e.link, date: e.date, used: checked.usedSources.includes(e.n) })),
+    evidenceCount: evidence.length,
+    warnings: findBanned(draft.titles.join('\n') + '\n' + checked.body),
   });
 }
