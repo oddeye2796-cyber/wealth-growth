@@ -60,28 +60,124 @@ async function fetchPageText(link: string, keyword: string): Promise<string> {
   }
 }
 
-export async function gatherEvidence(keyword: string, title: string, reference: string): Promise<Evidence[]> {
+// 지원사업·제도 글에서 독자가 궁금해하는 항목. 항목마다 따로 찾고, 근거가 있는지 확인합니다.
+type Aspect = { name: string; query: string; found: RegExp };
+const PROGRAM_ASPECTS: Aspect[] = [
+  { name: '지원 대상·자격', query: '지원 대상 자격', found: /지원\s*대상|신청\s*자격|대상자|자격\s*요건|소득\s*기준/ },
+  { name: '지원 금액·한도', query: '지원 금액', found: /\d[\d,.]*\s*(만\s*원|원)|지원\s*금액|한도/ },
+  { name: '신청 기간·마감', query: '신청 기간', found: /신청\s*기간|접수\s*기간|마감|\d{1,2}\s*월\s*\d{1,2}\s*일\s*(부터|까지)|\d{1,2}\.\d{1,2}\.?\s*\(?[월화수목금토일]?\)?\s*~/ },
+  { name: '신청 방법', query: '신청 방법', found: /신청\s*방법|온라인\s*신청|방문\s*신청|주민센터|행정복지센터|누리집|홈페이지|앱에서|접수\s*방법/ },
+  { name: '제출 서류', query: '제출 서류', found: /제출\s*서류|구비\s*서류|증빙\s*서류|신청서|증명서/ },
+  { name: '사용처·사용 방법', query: '사용처', found: /사용처|사용\s*가능|사용\s*방법|가맹점|구매\s*가능|품목/ },
+  { name: '문의처', query: '문의', found: /문의|콜센터|상담\s*센터|☎|\d{2,4}-\d{3,4}-\d{4}/ },
+  { name: '달라진 점', query: '달라진 점', found: /달라진|변경|확대|개편|새로|올해부터/ },
+];
+const GENERAL_ASPECTS: Aspect[] = [
+  { name: '방법·절차', query: '방법', found: /방법|순서|절차|설정/ },
+  { name: '비용·가격', query: '가격', found: /\d[\d,.]*\s*(만\s*원|원)|가격|요금|무료/ },
+  { name: '주의할 점', query: '주의사항', found: /주의|유의|조심|안\s*되는/ },
+  { name: '차이·비교', query: '차이', found: /차이|비교|장단점|다른\s*점/ },
+  { name: '자주 묻는 질문', query: '자주 묻는 질문', found: /자주\s*묻는|FAQ|Q\.|질문/ },
+];
+const PROGRAM_WORD = /지원|바우처|사업|공고|신청|급여|수당|장려금|보조금|대출|환급|감면|혜택|크레딧|쿠폰|제도/;
+
+/** "농식품 바우처 지원 신청" → "농식품 바우처" 처럼 뒤에 붙은 일반 단어를 떼어 냅니다. */
+function coreOf(keyword: string): string {
+  const tail = /\s*(신청\s*방법|신청|방법|하는\s*법|지원사업|지원|공고|안내|자격|조건|대상|총정리|정리)$/;
+  let k = keyword.trim();
+  for (let i = 0; i < 4; i++) {
+    const next = k.replace(tail, '').trim();
+    if (next === k || next.length < 2) break;
+    k = next;
+  }
+  return k;
+}
+
+/** 검색 결과 제목·요약에서 정식 사업명을 찾습니다. 예: "농식품 바우처 지원사업" */
+function officialNameOf(core: string, texts: string[]): string {
+  const last = core.split(/\s+/).pop() || core;
+  const esc = last.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`([가-힣A-Za-z0-9·]{1,10}\\s?){0,3}${esc}\\s?[가-힣·]{0,8}\\s?(지원사업|사업|제도)`, 'g');
+  const count = new Map<string, number>();
+  for (const t of texts) {
+    for (const m of t.matchAll(re)) {
+      const name = m[0].replace(/\s+/g, ' ').replace(/^(\d{2,4}\s*년도?|올해|내년)\s*/, '').trim();
+      if (name.length < core.length || name.length > 30) continue;
+      if (!core.split(/\s+/).every((w) => name.includes(w))) continue;
+      count.set(name, (count.get(name) ?? 0) + 1);
+    }
+  }
+  const best = [...count.entries()].filter(([, c]) => c >= 2).sort((a, b) => b[1] - a[1] || a[0].length - b[0].length)[0];
+  return best && best[0] !== core ? best[0] : '';
+}
+
+export function yearsOf(text: string): number[] {
+  const ys = new Set<number>();
+  for (const m of text.matchAll(/(?:^|[^\d])(20\d{2})\s*년/g)) ys.add(Number(m[1]));
+  for (const m of text.matchAll(/['’](\d{2})\s*년/g)) ys.add(2000 + Number(m[1]));
+  return [...ys];
+}
+
+export type Gathered = { evidence: Evidence[]; gaps: string[]; officialName: string; searches: number };
+
+/**
+ * 근거 자료를 여러 갈래로 모읍니다.
+ * 1) 키워드·공고·뉴스 검색 → 2) 정식 사업명 찾기 → 3) 항목별(대상·금액·기간 등) 검색
+ * → 4) 공공기관·뉴스 페이지 본문 가져오기 → 5) 근거가 빈 항목만 한 번 더 찾기
+ */
+export async function gatherEvidence(keyword: string, title: string, reference: string): Promise<Gathered> {
   const out: Evidence[] = [];
   let n = 1;
+  let searches = 0;
   if (reference) {
     out.push({ n: n++, kind: '형이 붙인 자료', title: '형이 붙여 넣은 참고 자료', link: '', date: '', text: reference });
   }
-  if (!naverReady()) return out;
+  const isProgram = PROGRAM_WORD.test(keyword + ' ' + title);
+  const aspects = isProgram ? PROGRAM_ASPECTS : GENERAL_ASPECTS;
+  if (!naverReady()) {
+    return { evidence: out, gaps: [], officialName: '', searches };
+  }
 
-  const query = keyword;
+  const thisYear = Number(new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 4));
+  const core = coreOf(keyword);
+
+  // 1) 기본 검색
+  searches += 4;
   const [webA, webB, newsSim, newsDate] = await Promise.all([
-    searchWeb(query, 10),
-    searchWeb(`${query} 공고`, 10),
-    searchNewsSorted(query, 8, 'sim'),
-    searchNewsSorted(title && title !== keyword ? title : `${query} 신청`, 6, 'date'),
+    searchWeb(keyword, 10),
+    searchWeb(isProgram ? `${core} 공고` : `${core} 공식`, 10),
+    searchNewsSorted(keyword, 10, 'sim'),
+    searchNewsSorted(title && title !== keyword ? title : isProgram ? `${core} 신청` : core, 10, 'date'),
+  ]);
+
+  // 2) 정식 사업명
+  const officialName = isProgram
+    ? officialNameOf(core, [...webA, ...webB, ...newsSim, ...newsDate].map((x) => `${x.title} ${x.summary}`))
+    : '';
+  const base = officialName || core;
+
+  // 3) 항목별 검색 (웹문서) + 정식 사업명 검색
+  const aspectQueries = aspects.map((a) => `${base} ${a.query}`);
+  searches += aspectQueries.length + (officialName ? 2 : 0);
+  const [aspectWeb, nameWeb, nameNews] = await Promise.all([
+    Promise.all(aspectQueries.map((q) => searchWeb(q, 5))),
+    officialName ? searchWeb(`${thisYear} ${officialName}`, 10) : Promise.resolve([]),
+    officialName ? searchNewsSorted(officialName, 10, 'date') : Promise.resolve([]),
   ]);
 
   const seen = new Set<string>();
-  const web = [...webA, ...webB].filter((w) => w.link && !seen.has(w.link) && seen.add(w.link));
-  // 공공기관 누리집을 앞에 둡니다.
-  const official = web.filter((w) => OFFICIAL.test(w.link));
-  const other = web.filter((w) => !OFFICIAL.test(w.link));
-  for (const w of [...official.slice(0, 6), ...other.slice(0, 3)]) {
+  const webAll = [...nameWeb, ...webA, ...webB, ...aspectWeb.flat()].filter(
+    (w) => w.link && !seen.has(w.link) && seen.add(w.link),
+  );
+  // 1년 넘게 지난 뉴스는 뺍니다 (작년 공고가 올해 내용처럼 쓰이지 않게).
+  const cutoff = `${thisYear - 1}-${new Date().toISOString().slice(5, 10)}`;
+  const newsAll = [...nameNews, ...newsDate, ...newsSim].filter(
+    (x) => x.link && !seen.has(x.link) && seen.add(x.link) && (!x.date || x.date >= cutoff),
+  );
+
+  const official = webAll.filter((w) => OFFICIAL.test(w.link));
+  const other = webAll.filter((w) => !OFFICIAL.test(w.link));
+  for (const w of [...official.slice(0, 10), ...other.slice(0, 4)]) {
     out.push({
       n: n++,
       kind: OFFICIAL.test(w.link) ? '공공기관 웹문서' : '웹문서',
@@ -91,28 +187,67 @@ export async function gatherEvidence(keyword: string, title: string, reference: 
       text: `${w.title}. ${w.summary}`,
     });
   }
-  for (const item of [...newsSim, ...newsDate]) {
-    if (!item.link || seen.has(item.link)) continue;
-    seen.add(item.link);
+  for (const item of newsAll.slice(0, 12)) {
     out.push({ n: n++, kind: '뉴스', title: item.title, link: item.link, date: item.date, text: `${item.title}. ${item.summary}` });
-    if (out.length >= 22) break;
   }
 
-  // 검색 요약 몇 줄만으로는 근거가 모자라서, 앞쪽 자료 6개(공공기관 우선, 다음 뉴스)는 페이지 본문까지 가져옵니다.
-  const targets = out.filter((e) => e.link).slice(0, 6);
-  const bodies = await Promise.all(targets.map((e) => fetchPageText(e.link, keyword)));
+  // 4) 페이지 본문: 공공기관 문서 최대 6개, 뉴스 최대 5개
+  const targets = [
+    ...out.filter((e) => e.kind === '공공기관 웹문서').slice(0, 6),
+    ...out.filter((e) => e.kind === '뉴스').slice(0, 5),
+    ...out.filter((e) => e.kind === '웹문서').slice(0, 1),
+  ];
+  const bodies = await Promise.all(targets.map((e) => fetchPageText(e.link, core)));
   targets.forEach((e, i) => {
     if (bodies[i]) {
       e.text = `${e.text}\n${bodies[i]}`;
       e.full = true;
     }
   });
-  return out;
+
+  // 5) 근거가 빈 항목만 한 번 더 찾기 (뉴스 + 웹문서, 본문까지)
+  const allText = () => out.map((e) => e.text).join('\n');
+  const missing = aspects.filter((a) => !a.found.test(allText()));
+  if (missing.length) {
+    searches += missing.length * 2;
+    const extra = await Promise.all(
+      missing.map(async (a) => {
+        const [w, nw] = await Promise.all([
+          searchWeb(`${base} ${a.name.split('·')[0]}`, 5),
+          searchNewsSorted(`${base} ${a.query}`, 5, 'sim'),
+        ]);
+        const picks = [
+          ...w.map((x) => ({ ...x, kind: OFFICIAL.test(x.link) ? ('공공기관 웹문서' as const) : ('웹문서' as const), date: '' })),
+          ...nw.filter((x) => !x.date || x.date >= cutoff).map((x) => ({ ...x, kind: '뉴스' as const })),
+        ].filter((x) => x.link && !seen.has(x.link) && seen.add(x.link));
+        return picks.slice(0, 2);
+      }),
+    );
+    const add = extra.flat().slice(0, 8);
+    const addBodies = await Promise.all(add.map((x) => fetchPageText(x.link, core)));
+    add.forEach((x, i) => {
+      out.push({
+        n: n++,
+        kind: x.kind,
+        title: x.title,
+        link: x.link,
+        date: x.date,
+        text: `${x.title}. ${x.summary}${addBodies[i] ? `\n${addBodies[i]}` : ''}`,
+        full: !!addBodies[i],
+      });
+    });
+  }
+  const gaps = aspects.filter((a) => !a.found.test(allText())).map((a) => a.name);
+
+  return { evidence: out.slice(0, 40), gaps, officialName, searches };
 }
 
 export function evidenceBlock(ev: Evidence[]): string {
   return ev
-    .map((e) => `[${e.n}] (${e.kind}${e.date ? `, ${e.date}` : ''}) ${e.title}\n${e.text.slice(0, e.kind === '형이 붙인 자료' ? 20000 : e.full ? 3600 : 600)}`)
+    .map((e) => {
+      const ys = yearsOf(e.text).sort();
+      return `[${e.n}] (${e.kind}${e.date ? `, ${e.date}` : ''}${ys.length ? `, 언급 연도 ${ys.join('·')}` : ''}) ${e.title}\n${e.text.slice(0, e.kind === '형이 붙인 자료' ? 20000 : e.full ? 3600 : 600)}`;
+    })
     .join('\n\n');
 }
 
@@ -172,6 +307,20 @@ type CheckResult = { ok: boolean; reason: string; cites: number[] };
  */
 export function verifyBody(body: string, ev: Evidence[]): Verified {
   const byN = new Map(ev.map((e) => [e.n, norm(e.text)]));
+  // 작년 이전 자료 가려내기: 자료 2곳 이상에 나온 가장 최근 연도를 "올해 기준"으로 봅니다.
+  const yearCount = new Map<number, number>();
+  const yearsByN = new Map<number, number[]>();
+  for (const e of ev) {
+    const ys = yearsOf(e.text);
+    yearsByN.set(e.n, ys);
+    for (const y of ys) yearCount.set(y, (yearCount.get(y) ?? 0) + 1);
+  }
+  const nowYear = new Date().getFullYear();
+  const latest = Math.max(0, ...[...yearCount.entries()].filter(([y, c]) => c >= 2 && y <= nowYear + 1).map(([y]) => y));
+  const isOld = (k: number) => {
+    const ys = yearsByN.get(k) ?? [];
+    return latest > 0 && ys.length > 0 && Math.max(...ys) < latest;
+  };
   const removed: string[] = [];
   const used = new Set<number>();
   let supported = 0;
@@ -202,6 +351,10 @@ export function verifyBody(body: string, ev: Evidence[]): Verified {
       return { ok: false, reason: badCite ? '없는 근거 번호' : '근거 번호 없음', cites: [] };
     }
 
+    // 숫자가 든 문장이 예전 연도 자료만 근거로 하고 연도도 밝히지 않았으면 뺍니다.
+    if (hasNumber && cites.every(isOld) && yearsOf(bare).length === 0) {
+      return { ok: false, reason: `${latest}년보다 예전 자료만 근거로 함`, cites };
+    }
     const citedText = cites.map((k) => byN.get(k) ?? '').join(' ');
     // 날짜는 월·일을 한 묶음으로 맞춰 봅니다.
     for (const m of bare.matchAll(DATE_PAIR)) {

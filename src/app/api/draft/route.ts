@@ -178,7 +178,7 @@ function parseKeywords(text: string, max = 3): KeywordIdea[] {
 
 // ───────── 모드 B: 초안 ─────────
 
-function buildDraftPrompt(keyword: string, title: string, ev: Evidence[]): string {
+function buildDraftPrompt(keyword: string, title: string, ev: Evidence[], officialName: string): string {
   const sources = ev.length
     ? `# 근거 자료 (이 목록 밖의 사실은 쓰지 않는다)\n${evidenceBlock(ev)}`
     : '# 근거 자료\n없음. 사실(대상·조건·기간·금액·기관명 등)은 하나도 쓰지 않는다.';
@@ -195,10 +195,12 @@ ${COMMON_RULES}
 - 근거 자료에 없거나 자료끼리 다른 내용은 아예 쓰지 않는다. 짐작해서 채우지 않고, [확인 필요] 같은 빈칸 표시도 쓰지 않는다.
 - 따옴표 인용은 근거 자료에 글자 그대로 있을 때만 쓴다.
 - 자료가 적으면 글이 짧아도 된다. 분량을 채우려고 지어내지 않는다.
+- 자료에 있는 내용은 빠뜨리지 않고 쓴다: 대상·자격, 금액·한도, 기간·마감, 신청 방법, 제출 서류, 사용처, 문의처, 달라진 점 중 근거 자료에 있는 것은 모두 다룬다. 여러 자료에 흩어진 내용을 모아서 쓴다.
+- 자료마다 "언급 연도"가 다르면 가장 최근 연도 자료를 기준으로 쓴다. 예전 연도 자료의 금액·기간을 올해 내용처럼 쓰지 않는다. 예전 내용과 비교할 때는 연도를 밝힌다.
 - 근거 번호가 없는 문장은 안내·권유("공고문에서 꼭 확인해 보세요")만 쓴다.
 
 # 입력
-핵심 키워드: ${keyword}
+핵심 키워드: ${keyword}${officialName ? `\n검색 결과에서 찾은 정식 이름(자료로 확인될 때만 그대로 쓴다): ${officialName}` : ''}
 ${title ? `선택된 제목: ${title}` : '선택된 제목: 없음 (제목 후보 5개를 만들고 첫 번째 제목으로 본문을 쓴다)'}
 오늘 날짜: ${todayKst()}
 
@@ -342,10 +344,11 @@ async function handle(request: Request, ctx: { stage: string }): Promise<Respons
 
   // 근거 자료: 형이 붙인 자료 + 네이버 웹문서(공공기관 우선)·뉴스. 이 밖의 사실은 쓰지 않게 합니다.
   ctx.stage = '근거 자료 모으기';
-  const evidence = await gatherEvidence(keyword, title, reference);
+  const gathered = await gatherEvidence(keyword, title, reference);
+  const evidence = gathered.evidence;
   ctx.stage = 'Gemini로 초안 쓰기';
   // 시작부터 170초가 지나면 모델 호출을 멈추고 이유를 돌려줍니다 (서버 한도 300초 안).
-  const result = await generateJson(buildDraftPrompt(keyword, title, evidence), {
+  const result = await generateJson(buildDraftPrompt(keyword, title, evidence, gathered.officialName), {
     search: false,
     deadline: startedAt + 170000,
   });
@@ -369,6 +372,7 @@ async function handle(request: Request, ctx: { stage: string }): Promise<Respons
       {
         error: `근거 자료로 확인되는 내용이 ${checked.supported}개뿐이라 초안을 만들지 않았어요. 가져온 자료 ${evidence.length}개로는 대상·기간·금액 같은 핵심이 확인되지 않아요. 공고문 원문(정부·기관 누리집 공고 본문)을 참고 자료 칸에 붙여 넣고 다시 만들어 주세요.`,
         removed: checked.removed,
+        gaps: gathered.gaps,
       },
       { status: 422 },
     );
@@ -389,6 +393,7 @@ async function handle(request: Request, ctx: { stage: string }): Promise<Respons
         ...titles.removed.map((t) => `제목 "${t}" (근거 자료에 없는 숫자)`),
         ...tags.removed.map((t) => `해시태그 ${t} (근거 자료에 없는 숫자)`),
       ],
+      gaps: gathered.gaps,
     },
     sources: evidence.map((e) => ({ n: e.n, kind: e.kind, title: e.title, url: e.link, date: e.date, used: checked.usedSources.includes(e.n) })),
     evidenceCount: evidence.length,

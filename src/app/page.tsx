@@ -17,7 +17,7 @@ type Draft = {
   body: string;
   hashtags: string[];
   thumbnailPrompt: string;
-  review: { mismatches: string[]; exaggerations: string[]; removed: string[] };
+  review: { mismatches: string[]; exaggerations: string[]; removed: string[]; gaps?: string[] };
   warnings: string[];
   sources: EvidenceSource[];
   evidenceCount: number;
@@ -422,7 +422,10 @@ export default function DraftTool() {
               ? '서버 처리 시간을 넘겨서 멈췄어요. 한 번 더 눌러 주세요.'
               : `초안을 만들지 못했어요. (응답 코드 ${res.status})`),
         );
-        setErrorRemoved(Array.isArray(data.removed) ? data.removed : []);
+        setErrorRemoved([
+          ...(Array.isArray(data.gaps) && data.gaps.length ? [`자료를 못 찾은 항목: ${data.gaps.join(', ')}`] : []),
+          ...(Array.isArray(data.removed) ? data.removed : []),
+        ]);
       }
     } catch {
       setError('연결이 끊겼어요. 다시 눌러 주세요.');
@@ -728,6 +731,10 @@ export default function DraftTool() {
 
           <div style={box}>
             <SectionTitle n={5} text="자동 검수 결과" />
+            <ReviewList
+              title="자료를 못 찾아서 본문에 없는 항목 (공고문을 참고 자료에 넣으면 채울 수 있어요)"
+              items={draft.review.gaps ?? []}
+            />
             <ReviewList title="근거가 없어서 본문에서 뺀 것" items={draft.review.removed} />
             <ReviewList title="자료가 부족하거나 자료끼리 다른 점" items={draft.review.mismatches} />
             <ReviewList
