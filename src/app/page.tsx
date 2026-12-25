@@ -17,7 +17,7 @@ type Draft = {
   body: string;
   hashtags: string[];
   thumbnailPrompt: string;
-  review: { mismatches: string[]; exaggerations: string[]; removed: string[]; gaps?: string[] };
+  review: { mismatches: string[]; exaggerations: string[]; removed: string[]; gaps?: string[]; rewritten?: boolean };
   warnings: string[];
   sources: EvidenceSource[];
   evidenceCount: number;
@@ -731,6 +731,9 @@ export default function DraftTool() {
 
           <div style={box}>
             <SectionTitle n={5} text="자동 검수 결과" />
+            {draft.review.rewritten && (
+              <p style={{ ...muted, marginBottom: '0.75rem' }}>첫 초안이 근거 대조 뒤 너무 짧아서, 같은 자료로 한 번 더 써서 더 나은 쪽을 보여 드려요.</p>
+            )}
             <ReviewList
               title="자료를 못 찾아서 본문에 없는 항목 (공고문을 참고 자료에 넣으면 채울 수 있어요)"
               items={draft.review.gaps ?? []}

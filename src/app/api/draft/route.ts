@@ -194,7 +194,8 @@ ${COMMON_RULES}
 - 날짜는 근거 자료에 적힌 대로 월과 일을 함께 쓴다. 자료에 월이 없으면 그 날짜는 쓰지 않는다.
 - 근거 자료에 없거나 자료끼리 다른 내용은 아예 쓰지 않는다. 짐작해서 채우지 않고, [확인 필요] 같은 빈칸 표시도 쓰지 않는다.
 - 따옴표 인용은 근거 자료에 글자 그대로 있을 때만 쓴다.
-- 자료가 적으면 글이 짧아도 된다. 분량을 채우려고 지어내지 않는다.
+- 근거 번호는 그 숫자·날짜·내용이 실제로 적힌 자료의 번호를 단다. 금액·날짜는 자료에 적힌 표기 그대로 옮기는 게 가장 안전하다.
+- 분량을 채우려고 지어내지는 않지만, 자료에 있는 내용은 최대한 많이 살려서 충실하게 쓴다.
 - 자료에 있는 내용은 빠뜨리지 않고 쓴다: 대상·자격, 금액·한도, 기간·마감, 신청 방법, 제출 서류, 사용처, 문의처, 달라진 점 중 근거 자료에 있는 것은 모두 다룬다. 여러 자료에 흩어진 내용을 모아서 쓴다.
 - 자료마다 "언급 연도"가 다르면 가장 최근 연도 자료를 기준으로 쓴다. 예전 연도 자료의 금액·기간을 올해 내용처럼 쓰지 않는다. 예전 내용과 비교할 때는 연도를 밝힌다.
 - 근거 번호가 없는 문장은 안내·권유("공고문에서 꼭 확인해 보세요")만 쓴다.
@@ -212,11 +213,20 @@ ${sources}
 1. titles: ${title ? '선택된 제목을 첫 번째로 두고, 대안 4개를 더해 5개' : '제목 후보 5개'}
 - 핵심 키워드를 제목 앞부분에, 30자 안팎, 근거 자료로 실제 답할 수 있는 내용만 약속
 
-2. body: 복붙용 본문 초안 (네이버 모바일 최적화, 근거가 충분하면 1,500자 안팎, 부족하면 더 짧게)
-- #, * 같은 마크다운 기호는 쓰지 않는다. 단, 조건·일정·한도 정리는 마크다운 표(| |)를 쓴다
+2. body: 복붙용 본문 초안 (네이버 모바일 최적화, 자료가 충분하면 2,000자 안팎)
+- #, * 같은 마크다운 기호는 쓰지 않는다. 단, 표는 마크다운 표(| |)로 쓴다
+- 구성 (자료에 있는 것만, 순서대로):
+  ① 첫 문단: 검색한 사람의 질문에 바로 답하는 2~3문장
+  ② ■ 한눈에 보는 핵심 정리: 반드시 표로. 행은 대상·자격 / 지원 금액·한도 / 신청 기간 / 신청 방법 / 문의처 중 자료에 있는 것 (행마다 근거 번호)
+  ③ ■ 신청 절차: 순서대로 "- 1단계: …" 형식
+  ④ ■ 제출 서류
+  ⑤ ■ 사용처·사용 못 하는 곳 (지원금·바우처일 때)
+  ⑥ ■ 자주 묻는 질문: "- Q. …" 다음 줄에 "- A. …" 형식으로 2~4개, 답은 자료로만
+  ⑦ 마무리 1~2문장 (공고문 원문 확인 권유)
+- 자료에 없는 항목은 소제목째 빼고, 지원사업이 아닌 주제는 같은 방식으로 그 주제에 맞게 소제목을 고른다
 - 어조: 친근하고 읽기 쉬운 구어체(~해요, ~거든요, ~해보세요)
 - 첫 문단에서 검색한 사람의 질문에 근거 자료로 답한다
-- 소제목은 "■ " 기호로 3~4개, 항목 나열은 "- 항목: 내용" 형식
+- 소제목은 "■ " 기호, 항목 나열은 "- 항목: 내용" 형식
 - 한 문장은 짧게, 2~3문장마다 빈 줄
 - 글쓴이나 네가 직접 겪은 일처럼 쓰지 않는다 ("제가 신청해 보니", "저도" 등 금지). 경험담 자리 표시도 넣지 않는다
 - "결론적으로", "다양한 측면에서" 같은 상투적 표현 금지
@@ -348,21 +358,47 @@ async function handle(request: Request, ctx: { stage: string }): Promise<Respons
   const evidence = gathered.evidence;
   ctx.stage = 'Gemini로 초안 쓰기';
   // 시작부터 170초가 지나면 모델 호출을 멈추고 이유를 돌려줍니다 (서버 한도 300초 안).
-  const result = await generateJson(buildDraftPrompt(keyword, title, evidence, gathered.officialName), {
-    search: false,
-    deadline: startedAt + 170000,
-  });
+  const prompt = buildDraftPrompt(keyword, title, evidence, gathered.officialName);
+  const result = await generateJson(prompt, { search: false, deadline: startedAt + 170000 });
   if ('error' in result) {
     return Response.json({ error: `초안 쓰기 단계에서 멈췄어요. ${result.error}` }, { status: result.status });
   }
   ctx.stage = '초안 읽기·근거 대조';
-  const draft = parseDraft(result.text);
+  let draft = parseDraft(result.text);
   if (!draft) {
     return Response.json({ error: '초안을 읽지 못했어요. 한 번 더 눌러 주세요.' }, { status: 502 });
   }
 
   // 본문을 근거 자료와 대조해, 확인 안 되는 문장·항목·표 행은 통째로 뺍니다.
-  const checked = verifyBody(draft.body, evidence);
+  let checked = verifyBody(draft.body, evidence);
+  let rewritten = false;
+
+  // 대조 뒤 너무 짧거나 핵심 표가 없으면, 빠진 이유를 알려 주고 같은 자료로 한 번 더 쓰게 합니다.
+  // (Gemini 호출은 최대 2번, 남은 시간이 70초 넘을 때만)
+  if ((checked.supported < 10 || checked.tableRows === 0) && startedAt + 170000 - Date.now() > 70000) {
+    ctx.stage = '빠진 내용 보완해 다시 쓰기';
+    const feedback = [
+      '# 첫 초안 검사 결과 (이걸 보고 본문을 다시 쓴다)',
+      `- 근거 자료로 확인된 문장·행: ${checked.supported}개, 핵심 정리 표의 남은 행: ${checked.tableRows}개`,
+      checked.removed.length ? `- 아래는 근거 자료에서 확인되지 않아 빠진 문장이다. 번호를 잘못 달았으면 내용이 실제로 적힌 자료 번호로 고치고, 자료에 없는 내용이면 쓰지 않는다:\n${checked.removed.slice(0, 25).map((r) => `  · ${r}`).join('\n')}` : '',
+      gathered.gaps.length ? `- 자료에서 못 찾은 항목(쓰지 않는다): ${gathered.gaps.join(', ')}` : '',
+      '- 근거 자료를 다시 꼼꼼히 읽고, 자료에 있는 대상·금액·기간·방법·서류·사용처·문의처를 빠짐없이 쓴다. 핵심 정리 표는 반드시 넣는다.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const second = await generateJson(`${prompt}\n\n${feedback}`, { search: false, deadline: startedAt + 170000 });
+    const draft2 = 'error' in second ? null : parseDraft(second.text);
+    if (draft2) {
+      const checked2 = verifyBody(draft2.body, evidence);
+      const score = (c: typeof checked) => c.supported + c.tableRows * 2;
+      if (score(checked2) > score(checked)) {
+        draft = draft2;
+        checked = checked2;
+        rewritten = true;
+      }
+    }
+    ctx.stage = '초안 읽기·근거 대조';
+  }
   const titles = keepIfNumbersSupported(draft.titles, evidence);
   const tags = keepIfNumbersSupported(draft.hashtags, evidence);
 
@@ -394,6 +430,7 @@ async function handle(request: Request, ctx: { stage: string }): Promise<Respons
         ...tags.removed.map((t) => `해시태그 ${t} (근거 자료에 없는 숫자)`),
       ],
       gaps: gathered.gaps,
+      rewritten,
     },
     sources: evidence.map((e) => ({ n: e.n, kind: e.kind, title: e.title, url: e.link, date: e.date, used: checked.usedSources.includes(e.n) })),
     evidenceCount: evidence.length,

@@ -253,17 +253,24 @@ export function evidenceBlock(ev: Evidence[]): string {
 
 const norm = (t: string) => t.replace(/[,\s]/g, '');
 
-// 숫자가 들어간 표현: 2026년, 3,000만 원, 30%, 5개, 6시 등
-const NUM_TOKEN = /\d[\d,.]*\s*(?:%|퍼센트|억\s*원|만\s*원|천\s*원|원|억|만|천|명|개|곳|건|년|개월|월|일|시간|시|분|세|회|배|kg|㎡|평)?/g;
+// 숫자가 들어간 표현: 2026년, 30%, 5개, 6시 등 (금액·날짜는 따로 봅니다)
+const NUM_TOKEN = /\d[\d,.]*\s*(?:%|퍼센트|명|개|곳|건|년|개월|월|일|시간|시|분|세|회|배|kg|㎡|평)?/g;
 // 월·일이 함께 쓰인 날짜: 12월 31일
 const DATE_PAIR = /(\d{1,2})\s*월\s*(\d{1,2})\s*일/g;
+// 점·빗금으로 쓴 날짜: 2026. 1. 2. / 2026-01-02 / 2026/1/2
+const DOT_DATE = /(20\d{2})\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2})\.?/g;
+// 금액: 4만 원, 40,000원, 1억 400만 원, 5.7만원
+const MONEY = /\d[\d,]*(?:\.\d+)?\s*(?:억|천만|백만|만|천)(?:\s*\d[\d,]*(?:\.\d+)?\s*(?:천만|백만|만|천))*(?:\s*\d[\d,]*)?\s*원?|\d[\d,]*\s*원/g;
+const UNIT: Record<string, number> = { 억: 1e8, 천만: 1e7, 백만: 1e6, 만: 1e4, 천: 1e3 };
 // 근거 번호: [3], [1, 12], [8,16], [2-4]
 const CITE = /\[(\d{1,2}(?:\s*[,~\-]\s*\d{1,2})*)\]/g;
 // 글쓴이 경험담처럼 읽히는 표현 (AI가 겪은 일처럼 쓰면 안 됨)
 const EXPERIENCE = /(내\s*경험|제\s*경험|제가\s*(직접|해\s*보|써\s*보|신청해\s*보|받아\s*보)|저도\s|저는\s|직접\s*(해\s*보니|써\s*보니|신청해\s*보니|받아\s*보니)|해\s*보니까|써\s*보니까)/;
+const PLACEHOLDER = /\[\s*(확인\s*필요|내\s*경험)[^\]]*\]/;
 // 근거 번호 없이 남겨도 되는 안내·권유 문장
 const ADVICE = /(해\s*보세요|확인해\s*보세요|확인하세요|참고하세요|챙기세요|놓치지\s*마세요|알아볼게요|살펴볼게요|정리해\s*볼게요|정리했어요|알려\s*드릴게요|도움이\s*되길|바라요)[.!]?$/;
 const INTRO = /(다음과\s*같(습니다|아요)|아래와\s*같(습니다|아요)|정리하면|정리해\s*보면)[.:!]?$/;
+const STOP = new Set(['있어요', '있습니다', '합니다', '해요', '경우', '이번', '그리고', '통해', '대한', '위해', '함께', '또는', '이상', '이하', '미만', '초과', '가능', '여부', '내용', '항목', '구분', '현재', '관련', '대상']);
 
 function parseCites(seg: string): number[] {
   const out: number[] = [];
@@ -292,52 +299,145 @@ function tokenVariants(raw: string): string[] {
   return out;
 }
 
+/** "1억 400만 원" → 104000000, "40,000원" → 40000, "5.7만원" → 57000 */
+export function wonValue(s: string): number {
+  const t = s.replace(/[\s,]/g, '').replace(/원$/, '');
+  let total = 0;
+  let any = false;
+  for (const m of t.matchAll(/(\d+(?:\.\d+)?)(억|천만|백만|만|천)?/g)) {
+    any = true;
+    total += Number(m[1]) * (m[2] ? UNIT[m[2]] : 1);
+  }
+  return any ? Math.round(total) : NaN;
+}
+
+function moneyValues(text: string): Set<number> {
+  const out = new Set<number>();
+  for (const m of text.matchAll(MONEY)) {
+    const v = wonValue(m[0]);
+    if (Number.isFinite(v)) out.add(v);
+  }
+  return out;
+}
+
+/** 한국어 낱말의 앞부분(조사·어미를 대충 뗀 것)을 모읍니다. 자료와 같은 내용인지 볼 때 씁니다. */
+function stems(text: string): string[] {
+  const out = new Set<string>();
+  for (const w of text.replace(CITE, ' ').match(/[가-힣A-Za-z]{2,}/g) ?? []) {
+    if (STOP.has(w)) continue;
+    const s = /^[가-힣]+$/.test(w) && w.length >= 3 ? w.slice(0, Math.max(2, w.length - 2)) : w;
+    if (!STOP.has(s)) out.add(s);
+  }
+  return [...out];
+}
+
+/** 사업·공고 연도만 모읍니다: "2025년 ○○ 지원사업", "2025년도 예산", "'25년 공고" */
+function programYearsOf(text: string): number[] {
+  const ys = new Set<number>();
+  const re = /(?:(20\d{2})|['’](\d{2}))\s*년도?\s*([^.\n]{0,14})/g;
+  for (const m of text.matchAll(re)) {
+    if (/사업|공고|모집|예산|시행|바우처|지원|신청|접수/.test(m[3]) && !/매출|소득|기준|대비|말\b|말\s/.test(m[3])) {
+      ys.add(m[1] ? Number(m[1]) : 2000 + Number(m[2]));
+    }
+  }
+  return [...ys];
+}
+
+function kstYear(): number {
+  return Number(new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 4));
+}
+
 export type Verified = {
   body: string;
   removed: string[]; // 근거가 없어서 뺀 문장·항목·표 행
   usedSources: number[];
   supported: number; // 근거가 확인돼 남은 사실 문장·항목·행 수
+  tableRows: number; // 남은 표 데이터 행 수
+  recited: number; // 근거 번호를 바로잡거나 새로 붙인 수
 };
 
-type CheckResult = { ok: boolean; reason: string; cites: number[] };
+type CheckResult = { ok: boolean; reason: string; cites: number[]; recite?: number[] };
 
 /**
- * 본문을 근거와 대조해, 확인되지 않는 문장·목록 항목·표 행은 통째로 뺍니다.
- * [확인 필요]·[내 경험] 같은 자리 표시는 남기지 않습니다.
+ * 본문을 근거와 대조합니다.
+ * - 단 번호의 자료에서 숫자·금액·날짜가 확인되면 남깁니다.
+ * - 번호가 틀렸거나 없으면, 숫자와 내용 낱말이 함께 들어 있는 다른 자료를 찾아 번호를 바로잡습니다.
+ * - 그래도 확인되지 않는 문장·목록 항목·표 행은 통째로 뺍니다. [확인 필요]·[내 경험]은 남기지 않습니다.
  */
 export function verifyBody(body: string, ev: Evidence[]): Verified {
   const byN = new Map(ev.map((e) => [e.n, norm(e.text)]));
-  // 작년 이전 자료 가려내기: 자료 2곳 이상에 나온 가장 최근 연도를 "올해 기준"으로 봅니다.
-  const yearCount = new Map<number, number>();
-  const yearsByN = new Map<number, number[]>();
-  for (const e of ev) {
-    const ys = yearsOf(e.text);
-    yearsByN.set(e.n, ys);
-    for (const y of ys) yearCount.set(y, (yearCount.get(y) ?? 0) + 1);
-  }
-  const nowYear = new Date().getFullYear();
-  const latest = Math.max(0, ...[...yearCount.entries()].filter(([y, c]) => c >= 2 && y <= nowYear + 1).map(([y]) => y));
-  const isOld = (k: number) => {
-    const ys = yearsByN.get(k) ?? [];
-    return latest > 0 && ys.length > 0 && Math.max(...ys) < latest;
-  };
+  const rawByN = new Map(ev.map((e) => [e.n, e.text]));
+  const moneyByN = new Map(ev.map((e) => [e.n, moneyValues(e.text)]));
+  const stemsByN = new Map(ev.map((e) => [e.n, e.text]));
+  // 사업 연도(예: "2025년 농식품 바우처", "2025년도 공고")가 올해(한국 시간)보다 앞선 것만 나오는 자료는
+  // "예전 자료"로 봅니다. "2025년 매출 기준"처럼 기준 연도로 쓴 연도는 세지 않습니다.
+  const thisYear = kstYear();
+  const oldByN = new Map(
+    ev.map((e) => {
+      const ys = programYearsOf(e.text);
+      return [e.n, ys.length > 0 && Math.max(...ys) < thisYear];
+    }),
+  );
+  const isOld = (k: number) => oldByN.get(k) ?? false;
   const removed: string[] = [];
-  const used = new Set<number>();
   let supported = 0;
+  let tableRows = 0;
+  let recited = 0;
+
+  /** 문장의 숫자·금액·날짜가 모두 자료 ks 안에 있는지 봅니다. 맞으면 '', 아니면 이유. */
+  const factsMissing = (bare: string, ks: number[]): string => {
+    const text = ks.map((k) => byN.get(k) ?? '').join(' ');
+    const money = new Set<number>();
+    ks.forEach((k) => moneyByN.get(k)?.forEach((v) => money.add(v)));
+    let rest = bare;
+    for (const m of rest.matchAll(DOT_DATE)) {
+      const vars = dateVariants(Number(m[2]), Number(m[3]));
+      if (!text.includes(m[1]) || !vars.some((v) => text.includes(v))) return `근거 자료에 없는 날짜 "${m[0].trim()}"`;
+    }
+    rest = rest.replace(DOT_DATE, ' ');
+    for (const m of rest.matchAll(DATE_PAIR)) {
+      if (!dateVariants(Number(m[1]), Number(m[2])).some((v) => text.includes(v))) return `근거 자료에 없는 날짜 "${m[0]}"`;
+    }
+    rest = rest.replace(DATE_PAIR, ' ');
+    for (const m of rest.matchAll(MONEY)) {
+      const v = wonValue(m[0]);
+      if (Number.isFinite(v) && !money.has(v) && !text.includes(norm(m[0]))) return `근거 자료에 없는 금액 "${m[0].trim()}"`;
+    }
+    rest = rest.replace(MONEY, ' ');
+    for (const m of rest.matchAll(NUM_TOKEN)) {
+      const raw = m[0].trim();
+      if (/^\d$/.test(raw)) continue; // 한 자리 숫자 단독은 넘어감
+      if (!tokenVariants(raw).some((v) => text.includes(v))) return `근거 자료에 없는 숫자 "${raw}"`;
+    }
+    return '';
+  };
+
+  /** 숫자와 내용 낱말이 함께 확인되는 자료를 찾습니다 (숫자만 우연히 같은 자료는 쓰지 않음). */
+  const findSource = (bare: string, hasNumber: boolean, skip: number[]): number | null => {
+    const st = stems(bare);
+    // 숫자가 있으면 숫자 + 내용 낱말 최소 1~2개, 숫자가 없으면 낱말 60% 이상이 같은 자료에 있어야 합니다.
+    if (st.length < (hasNumber ? 1 : 2)) return null;
+    const need = hasNumber ? Math.min(2, st.length) : Math.max(2, Math.ceil(st.length * 0.6));
+    let best: { k: number; hit: number } | null = null;
+    for (const e of ev) {
+      if (skip.includes(e.n)) continue;
+      if (hasNumber && isOld(e.n) && yearsOf(bare).length === 0) continue;
+      const raw = stemsByN.get(e.n) ?? '';
+      const hit = st.filter((s) => raw.includes(s)).length;
+      if (hit < need) continue;
+      if (hasNumber && factsMissing(bare, [e.n])) continue;
+      if (!best || hit > best.hit) best = { k: e.n, hit };
+    }
+    return best ? best.k : null;
+  };
 
   const check = (text: string): CheckResult => {
     const t = text.trim();
-    if (/\[\s*(확인\s*필요|내\s*경험)[^\]]*\]/.test(t)) return { ok: false, reason: '자리 표시만 있는 문장', cites: [] };
+    if (PLACEHOLDER.test(t)) return { ok: false, reason: '자리 표시만 있는 문장', cites: [] };
     if (EXPERIENCE.test(t)) return { ok: false, reason: '경험담처럼 읽히는 문장', cites: [] };
 
     const cites: number[] = [];
-    let badCite = false;
-    for (const m of t.matchAll(CITE)) {
-      for (const k of parseCites(m[1])) {
-        if (byN.has(k)) cites.push(k);
-        else badCite = true;
-      }
-    }
+    for (const m of t.matchAll(CITE)) for (const k of parseCites(m[1])) if (byN.has(k) && !cites.includes(k)) cites.push(k);
     // 오후 6시 → 18시처럼 시각 표기를 맞춰 봅니다.
     const bare = t
       .replace(CITE, '')
@@ -346,39 +446,72 @@ export function verifyBody(body: string, ev: Evidence[]): Verified {
       .trim();
     const hasNumber = /\d/.test(bare);
 
-    if (cites.length === 0) {
-      if (!hasNumber && ADVICE.test(bare)) return { ok: true, reason: '안내 문장', cites: [] };
-      return { ok: false, reason: badCite ? '없는 근거 번호' : '근거 번호 없음', cites: [] };
-    }
-
-    // 숫자가 든 문장이 예전 연도 자료만 근거로 하고 연도도 밝히지 않았으면 뺍니다.
-    if (hasNumber && cites.every(isOld) && yearsOf(bare).length === 0) {
-      return { ok: false, reason: `${latest}년보다 예전 자료만 근거로 함`, cites };
-    }
-    const citedText = cites.map((k) => byN.get(k) ?? '').join(' ');
-    // 날짜는 월·일을 한 묶음으로 맞춰 봅니다.
-    for (const m of bare.matchAll(DATE_PAIR)) {
-      const vars = dateVariants(Number(m[1]), Number(m[2]));
-      if (!vars.some((v) => citedText.includes(v))) return { ok: false, reason: `근거 자료에 없는 날짜 "${m[0]}"`, cites };
-    }
-    const rest = bare.replace(DATE_PAIR, ' ');
-    for (const m of rest.matchAll(NUM_TOKEN)) {
-      const raw = m[0].trim();
-      if (/^\d$/.test(raw)) continue; // 한 자리 숫자 단독은 넘어감
-      if (!tokenVariants(raw).some((v) => citedText.includes(v))) {
-        return { ok: false, reason: `근거 자료에 없는 숫자 "${raw}"`, cites };
+    if (cites.length) {
+      const fresh = cites.filter((k) => !(hasNumber && isOld(k) && yearsOf(bare).length === 0));
+      let why = fresh.length ? factsMissing(bare, fresh) : `${thisYear}년 전 자료만 근거로 함`;
+      // 숫자가 없는 문장은 내용 낱말이 단 자료에 절반 이상 있어야 합니다.
+      if (!why && !hasNumber) {
+        const st = stems(bare);
+        const raw = fresh.map((k) => stemsByN.get(k) ?? '').join(' ');
+        if (st.length && st.filter((x) => raw.includes(x)).length < Math.max(1, Math.ceil(st.length * 0.5))) {
+          why = '단 근거 자료에 없는 내용';
+        }
       }
+      if (!why) return { ok: true, reason: '', cites: fresh, recite: fresh.length !== cites.length ? fresh : undefined };
+      // 번호를 잘못 단 경우: 내용이 확인되는 다른 자료로 바로잡습니다.
+      const k = findSource(bare, hasNumber, []);
+      if (k !== null) return { ok: true, reason: '', cites: [k], recite: [k] };
+      return { ok: false, reason: why, cites };
     }
-    return { ok: true, reason: '', cites };
+    if (!hasNumber && ADVICE.test(bare)) return { ok: true, reason: '안내 문장', cites: [] };
+    // 번호가 빠진 경우: 자료에서 찾아 번호를 붙입니다.
+    const k = findSource(bare, hasNumber, []);
+    if (k !== null) return { ok: true, reason: '', cites: [k], recite: [k] };
+    return { ok: false, reason: '근거 번호가 없고 자료에서도 못 찾음', cites: [] };
   };
 
   const drop = (text: string, reason: string) => {
     const t = text.trim().replace(CITE, '').trim();
     if (t) removed.push(`${t.length > 80 ? t.slice(0, 80) + '…' : t} (${reason})`);
   };
-  const keep = (r: CheckResult) => {
-    r.cites.forEach((k) => used.add(k));
+  /** 근거 번호를 바꿔 답니다. 문장은 끝 문장부호 앞에, 표 행은 마지막 칸 끝에. */
+  const withCite = (text: string, ks: number[], kind: 'row' | 'line'): string => {
+    const tag = `[${ks.join(', ')}]`;
+    const t = text.replace(CITE, '').replace(/\s+\|/g, ' |');
+    if (kind === 'row') return t.replace(/\s*\|\s*$/, `${tag} |`);
+    const m = t.match(/^(.*?)([.!?。]?)\s*$/s);
+    return m ? `${m[1].trimEnd()}${tag}${m[2]}` : `${t}${tag}`;
+  };
+  const accept = (r: CheckResult) => {
     if (r.cites.length) supported++;
+    if (r.recite) recited++;
+  };
+
+  /** 문단을 문장으로 나눕니다. "2026. 1. 2."처럼 숫자 사이의 마침표에서는 자르지 않습니다. */
+  const sentences = (t: string): string[] => {
+    const out: string[] = [];
+    let cur = '';
+    for (let i = 0; i < t.length; i++) {
+      cur += t[i];
+      if (!/[.!?。]/.test(t[i])) continue;
+      let j = i + 1;
+      let cites = '';
+      while (j < t.length) {
+        const m = t.slice(j).match(/^\s*\[\d[\d,\s~\-]*\]/);
+        if (!m) break;
+        cites += m[0];
+        j += m[0].length;
+      }
+      if (j < t.length && !/\s/.test(t[j])) continue;
+      const nextChar = t.slice(j).trimStart()[0] ?? '';
+      if (t[i] === '.' && /\d/.test(t[i - 1] ?? '') && /\d/.test(nextChar)) continue;
+      cur += cites;
+      i = j - 1;
+      if (cur.trim()) out.push(cur.trim());
+      cur = '';
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
   };
 
   const src = body
@@ -394,7 +527,7 @@ export function verifyBody(body: string, ev: Evidence[]): Verified {
       continue;
     }
     if (t.startsWith('■')) {
-      out.push(t.replace(/\[\s*(확인\s*필요|내\s*경험)[^\]]*\]/g, '').replace(CITE, '').trim());
+      out.push(t.replace(new RegExp(PLACEHOLDER.source, 'g'), '').replace(CITE, '').trim());
       continue;
     }
     if (t.startsWith('|')) {
@@ -402,44 +535,41 @@ export function verifyBody(body: string, ev: Evidence[]): Verified {
       const rows: string[] = [];
       while (i < src.length && src[i].trim().startsWith('|')) rows.push(src[i++].trim());
       i--;
-      const isSep = (r: string) => /^\|?\s*:?-{2,}/.test(r.replace(/\|/g, '|').trim().replace(/^\|/, ''));
+      const isSep = (r: string) => /^\|?\s*:?-{2,}/.test(r.trim().replace(/^\|/, ''));
       const head = rows[0];
       const data = rows.slice(1).filter((r) => !isSep(r));
-      const kept = data.filter((r) => {
+      const kept: string[] = [];
+      for (const r of data) {
         const res = check(r.replace(/\|/g, ' '));
         if (res.ok && res.cites.length) {
-          keep(res);
-          return true;
-        }
-        drop(r.replace(/\|/g, ' ').replace(/\s+/g, ' '), res.ok ? '근거 번호 없음' : res.reason);
-        return false;
-      });
+          accept(res);
+          kept.push(res.recite ? withCite(r, res.recite, 'row') : r);
+        } else drop(r.replace(/\|/g, ' ').replace(/\s+/g, ' '), res.ok ? '근거 번호 없음' : res.reason);
+      }
       if (kept.length) {
         const cols = head.split('|').filter((c) => c.trim() !== '').length;
         out.push(head, '|' + ' --- |'.repeat(Math.max(cols, 1)), ...kept);
+        tableRows += kept.length;
       }
       continue;
     }
     if (/^[-•]\s/.test(t)) {
       const res = check(t);
       if (res.ok && res.cites.length) {
-        keep(res);
-        out.push(line);
+        accept(res);
+        out.push(res.recite ? withCite(line, res.recite, 'line') : line);
       } else drop(t, res.ok ? '근거 번호 없음' : res.reason);
       continue;
     }
     // 문단: 문장마다 확인
-    const parts = t.split(/(?<=[.!?。](?:\s*\[[^\]]*\])*)\s+/);
-    const keptParts = parts.filter((p) => {
-      if (!p.trim()) return false;
+    const keptParts: string[] = [];
+    for (const p of sentences(t)) {
       const res = check(p);
       if (res.ok) {
-        keep(res);
-        return true;
-      }
-      drop(p, res.reason);
-      return false;
-    });
+        accept(res);
+        keptParts.push(res.recite ? withCite(p, res.recite, 'line') : p);
+      } else drop(p, res.reason);
+    }
     if (keptParts.length) out.push(keptParts.join(' '));
   }
 
@@ -487,23 +617,34 @@ export function verifyBody(body: string, ev: Evidence[]): Verified {
 
   return {
     body: finalBody,
-    removed: removed.slice(0, 40),
+    removed: removed.slice(0, 60),
     usedSources: [...finalUsed].sort((a, b) => a - b),
     supported,
+    tableRows,
+    recited,
   };
 }
 
 /** 제목·해시태그: 숫자가 들어 있으면 근거 자료 어딘가에 그 숫자가 있어야 남깁니다. */
 export function keepIfNumbersSupported(items: string[], ev: Evidence[]): { kept: string[]; removed: string[] } {
   const all = norm(ev.map((e) => e.text).join(' '));
+  const money = new Set<number>();
+  ev.forEach((e) => moneyValues(e.text).forEach((v) => money.add(v)));
   const kept: string[] = [];
   const removed: string[] = [];
   for (const it of items) {
-    let ok = !EXPERIENCE.test(it) && !/\[\s*(확인\s*필요|내\s*경험)/.test(it);
-    for (const m of it.matchAll(DATE_PAIR)) {
+    let ok = !EXPERIENCE.test(it) && !PLACEHOLDER.test(it);
+    let rest = it;
+    for (const m of rest.matchAll(DATE_PAIR)) {
       if (!dateVariants(Number(m[1]), Number(m[2])).some((v) => all.includes(v))) ok = false;
     }
-    for (const m of it.replace(DATE_PAIR, ' ').matchAll(NUM_TOKEN)) {
+    rest = rest.replace(DATE_PAIR, ' ');
+    for (const m of rest.matchAll(MONEY)) {
+      const v = wonValue(m[0]);
+      if (Number.isFinite(v) && !money.has(v)) ok = false;
+    }
+    rest = rest.replace(MONEY, ' ');
+    for (const m of rest.matchAll(NUM_TOKEN)) {
       const raw = m[0].trim();
       if (/^\d$/.test(raw)) continue;
       if (!tokenVariants(raw).some((v) => all.includes(v))) ok = false;
