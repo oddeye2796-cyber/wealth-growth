@@ -8,7 +8,6 @@ type KeywordIdea = {
   category: string;
   titles: string[];
   checkSources: string[];
-  experiencePoints: string[];
   blogCount?: number | null;
   trend?: 'up' | 'flat' | 'down' | 'unknown';
   news?: { title: string; link: string; date: string }[];
@@ -18,7 +17,7 @@ type Draft = {
   body: string;
   hashtags: string[];
   thumbnailPrompt: string;
-  review: { mismatches: string[]; exaggerations: string[]; autoFixed: string[]; uncited: string[] };
+  review: { mismatches: string[]; exaggerations: string[]; removed: string[] };
   warnings: string[];
   sources: EvidenceSource[];
   evidenceCount: number;
@@ -38,10 +37,8 @@ const TREND_LABEL: Record<string, string> = {
 
 const PUBLISH_CHECKLIST = [
   '본문의 [번호]마다 근거 자료 링크를 열어 숫자·날짜·대상·조건이 실제로 그렇게 적혀 있는지 확인 (뉴스는 공고문 원문으로 한 번 더)',
-  '"근거 번호 없는 문장"에 나온 문장은 공식 자료로 확인하거나 지우기',
-  '[확인 필요] 자리는 공고문 원문을 보고 직접 채우거나 문장을 지우기',
+  '"근거가 없어서 뺀 것"을 보고, 꼭 필요한 내용이면 공고문 원문을 참고 자료에 넣고 다시 만들기',
   '줄간격 180 적용, 모바일 미리보기 확인',
-  'Ctrl+F로 [확인 필요], [내 경험: 직접 쓰기] 남은 곳 없는지 확인',
   '공고문·공식 페이지 실제 화면 캡처 1장 이상 넣기',
   '이미지 대체텍스트(설명) 입력',
 ];
@@ -300,6 +297,7 @@ export default function DraftTool() {
   const [reference, setReference] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [errorRemoved, setErrorRemoved] = useState<string[]>([]);
   const [draft, setDraft] = useState<Draft | null>(null);
 
   const draftFormRef = useRef<HTMLDivElement>(null);
@@ -409,6 +407,7 @@ export default function DraftTool() {
       return;
     }
     setError('');
+    setErrorRemoved([]);
     setDraft(null);
     setLoading(true);
     try {
@@ -418,6 +417,7 @@ export default function DraftTool() {
         if (!history.includes(keyword.trim())) saveHistory([...history, keyword.trim()]);
       } else if (res.status !== 401) {
         setError(data.error || '초안을 만들지 못했어요.');
+        setErrorRemoved(Array.isArray(data.removed) ? data.removed : []);
       }
     } catch {
       setError('연결이 끊겼어요. 다시 눌러 주세요.');
@@ -569,14 +569,6 @@ export default function DraftTool() {
                       </ul>
                     </>
                   )}
-                  {idea.experiencePoints.length > 0 && (
-                    <>
-                      <div style={{ ...muted, margin: '0.6rem 0 0.3rem' }}>[내 경험: 직접 쓰기] 포인트</div>
-                      <ul style={{ paddingLeft: '1.2rem', fontSize: '0.92rem' }}>
-                        {idea.experiencePoints.map((c) => <li key={c}>{c}</li>)}
-                      </ul>
-                    </>
-                  )}
                 </div>
               );
             })}
@@ -667,7 +659,7 @@ export default function DraftTool() {
         />
         <label style={label} htmlFor="ref">참고 자료 (선택)</label>
         <p style={{ ...muted, marginBottom: '0.5rem' }}>
-          공고문·공식 페이지 본문을 붙여 넣으면 가장 정확해요. 비워 두면 네이버 웹문서(공공기관 우선)·뉴스 검색 결과만 근거로 쓰고, 근거에 없는 내용은 [확인 필요]로 남겨요.
+          공고문·공식 페이지 본문을 붙여 넣으면 가장 정확해요. 비워 두면 네이버 웹문서(공공기관 우선)·뉴스 검색 결과만 근거로 써요. 근거로 확인되지 않는 문장은 본문에서 빼고, 뺀 내용은 맨 아래 검수 결과에만 보여 줘요.
         </p>
         <textarea
           id="ref"
@@ -680,16 +672,15 @@ export default function DraftTool() {
           {loading ? '초안 만드는 중… (최대 2분)' : '초안 만들기'}
         </button>
         {error && <p style={errorText}>{error}</p>}
+        {errorRemoved.length > 0 && (
+          <div style={{ marginTop: '0.75rem' }}>
+            <ReviewList title="근거가 없어서 뺀 것" items={errorRemoved} />
+          </div>
+        )}
       </div>
 
       {draft && (
         <>
-          {draft.evidenceCount === 0 && (
-            <p style={{ ...muted, color: '#fbbf24', marginBottom: '1rem' }}>
-              근거 자료를 하나도 못 가져와서 사실은 모두 [확인 필요]로 비웠어요. 공고문 본문을 참고 자료에 넣고 다시 만들어 주세요.
-            </p>
-          )}
-
           <div style={box}>
             <SectionTitle n={1} text="제목 후보" />
             <ol style={{ paddingLeft: '1.2rem' }}>
@@ -732,8 +723,7 @@ export default function DraftTool() {
 
           <div style={box}>
             <SectionTitle n={5} text="자동 검수 결과" />
-            <ReviewList title="근거 자료에 없어서 [확인 필요]로 바꾼 것" items={draft.review.autoFixed} />
-            <ReviewList title="근거 번호 없는 문장 (발행 전 꼭 확인)" items={draft.review.uncited} warn />
+            <ReviewList title="근거가 없어서 본문에서 뺀 것" items={draft.review.removed} />
             <ReviewList title="자료가 부족하거나 자료끼리 다른 점" items={draft.review.mismatches} />
             <ReviewList
               title="과장·약속으로 읽힐 문장"
@@ -741,7 +731,7 @@ export default function DraftTool() {
               warn
             />
             <p style={{ ...muted, marginTop: '0.5rem' }}>
-              숫자·날짜·금액은 사이트가 근거 자료와 글자 그대로 맞춰 봤어요. 문장 뜻이 자료와 맞는지까지는 기계로 다 못 잡으니, 아래 체크리스트대로 링크를 열어 확인해 주세요.
+              본문에는 근거 번호가 있고, 숫자·날짜·금액이 그 번호의 자료에 글자 그대로 있는 문장만 남겼어요. 문장 뜻이 자료와 맞는지까지는 기계로 다 못 잡으니, 아래 체크리스트대로 링크를 열어 확인해 주세요.
             </p>
           </div>
 

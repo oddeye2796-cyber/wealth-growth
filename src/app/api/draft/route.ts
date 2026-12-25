@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'crypto';
 import { generateJson } from '@/lib/draftModel';
-import { gatherEvidence, evidenceBlock, verifyBody, sourceFooter, type Evidence } from '@/lib/evidence';
+import { gatherEvidence, evidenceBlock, verifyBody, keepIfNumbersSupported, sourceFooter, type Evidence } from '@/lib/evidence';
 import { naverReady, naverLastError, searchNews, blogCount, trends, type NewsItem, type Trend } from '@/lib/naver';
 
 // AI 응답(웹 검색 포함)을 기다리는 최대 시간 (초)
@@ -70,11 +70,10 @@ ${exclude.length ? exclude.map((k) => `  - ${k}`).join('\n') : '  - (없음)'}
 각 키워드마다:
 1. 제목 후보 5개 (키워드를 제목 앞에, 30자 안팎, "무조건"/"1%만 아는"/"모르면 손해"/수익 금액 약속 금지)
 2. 사실 확인에 쓸 공식 기관·공고문 확인처 (기관명과 어디서 보는지)
-3. 글에 직접 넣을 만한 [내 경험: 직접 쓰기] 포인트 1~2개
 
 # 출력
 설명 없이 아래 JSON 하나로만 답한다.
-{"keywords": [{"keyword": "...", "category": "일상/생활" 또는 "IT/컴퓨터", "titles": ["...", 5개], "checkSources": ["..."], "experiencePoints": ["..."]}]}`;
+{"keywords": [{"keyword": "...", "category": "일상/생활" 또는 "IT/컴퓨터", "titles": ["...", 5개], "checkSources": ["..."]}]}`;
 }
 
 type KeywordIdea = {
@@ -82,7 +81,6 @@ type KeywordIdea = {
   category: string;
   titles: string[];
   checkSources: string[];
-  experiencePoints: string[];
   newsRefs?: number[];
   blogCount?: number | null;
   trend?: Trend;
@@ -114,12 +112,11 @@ ${exclude.length ? exclude.map((k) => `  - ${k}`).join('\n') : '  - (없음)'}
 각 후보마다:
 1. titles: 제목 후보 5개 (키워드를 앞에, 30자 안팎, "무조건"/"1%만 아는"/"모르면 손해"/수익 금액 약속 금지)
 2. checkSources: 사실 확인에 쓸 공식 기관·공고문 확인처
-3. experiencePoints: [내 경험: 직접 쓰기] 포인트 1~2개
-4. newsRefs: 근거 기사 번호 (위 [숫자])
+3. newsRefs: 근거 기사 번호 (위 [숫자])
 
 # 출력
 설명 없이 아래 JSON 하나로만 답한다.
-{"keywords": [{"keyword": "...", "category": "일상/생활" 또는 "IT/컴퓨터", "titles": [...], "checkSources": [...], "experiencePoints": [...], "newsRefs": [0, 3]}]}`;
+{"keywords": [{"keyword": "...", "category": "일상/생활" 또는 "IT/컴퓨터", "titles": [...], "checkSources": [...], "newsRefs": [0, 3]}]}`;
 }
 
 const TREND_WEIGHT: Record<Trend, number> = { up: 1.5, flat: 1, unknown: 0.9, down: 0.6 };
@@ -173,7 +170,6 @@ function parseKeywords(text: string, max = 3): KeywordIdea[] {
       category: typeof k?.category === 'string' ? k.category.trim() : '',
       titles: strList(k?.titles, 5),
       checkSources: strList(k?.checkSources, 5),
-      experiencePoints: strList(k?.experiencePoints, 3),
       newsRefs: Array.isArray(k?.newsRefs) ? (k.newsRefs as unknown[]).map(Number) : [],
     }))
     .filter((k) => k.keyword)
@@ -185,7 +181,7 @@ function parseKeywords(text: string, max = 3): KeywordIdea[] {
 function buildDraftPrompt(keyword: string, title: string, ev: Evidence[]): string {
   const sources = ev.length
     ? `# 근거 자료 (이 목록 밖의 사실은 쓰지 않는다)\n${evidenceBlock(ev)}`
-    : '# 근거 자료\n없음. 사실(대상·조건·기간·금액·기관명 등)은 하나도 쓰지 말고 [확인 필요]로 비운다.';
+    : '# 근거 자료\n없음. 사실(대상·조건·기간·금액·기관명 등)은 하나도 쓰지 않는다.';
 
   return `# 역할
 너는 네이버 블로그(일상/생활, IT/컴퓨터 분야)의 공개 정부 지원사업 공고·생활 제도 해설 글을 작성하는 편집 보조자다.
@@ -193,8 +189,10 @@ ${COMMON_RULES}
 
 # 가장 중요한 규칙: 지어내지 않는다
 - 사실은 아래 "근거 자료"에 적힌 것만 쓴다. 네가 원래 알던 지식으로 제도 이름·대상·조건·기간·금액·비율·기관명·공고 번호를 채우지 않는다.
-- 사실이 들어간 문장은 문장 끝에 근거 번호를 붙인다. 예: "신청은 1월 2일부터예요[3]." 표는 줄 끝에 붙인다.
-- 근거 자료에 없거나 자료끼리 다르면 그 자리를 [확인 필요]로 비운다. 짐작해서 채우지 않는다.
+- 사실이 들어간 문장·목록 항목은 끝에 근거 번호를 붙인다. 예: "신청은 1월 2일부터예요[3]." 근거가 둘이면 [3][5]처럼 따로 붙인다.
+- 표는 각 행의 마지막 칸 끝에 근거 번호를 붙인다. 예: | 지원 금액 | 25만원[1] |
+- 날짜는 근거 자료에 적힌 대로 월과 일을 함께 쓴다. 자료에 월이 없으면 그 날짜는 쓰지 않는다.
+- 근거 자료에 없거나 자료끼리 다른 내용은 아예 쓰지 않는다. 짐작해서 채우지 않고, [확인 필요] 같은 빈칸 표시도 쓰지 않는다.
 - 따옴표 인용은 근거 자료에 글자 그대로 있을 때만 쓴다.
 - 자료가 적으면 글이 짧아도 된다. 분량을 채우려고 지어내지 않는다.
 - 근거 번호가 없는 문장은 안내·권유("공고문에서 꼭 확인해 보세요")만 쓴다.
@@ -218,7 +216,7 @@ ${sources}
 - 첫 문단에서 검색한 사람의 질문에 근거 자료로 답한다
 - 소제목은 "■ " 기호로 3~4개, 항목 나열은 "- 항목: 내용" 형식
 - 한 문장은 짧게, 2~3문장마다 빈 줄
-- 글쓴이의 경력·수익·경험담을 지어내지 말고, 경험이 들어갈 자리 1~2곳은 [내 경험: 직접 쓰기]로 비워 둔다
+- 글쓴이나 네가 직접 겪은 일처럼 쓰지 않는다 ("제가 신청해 보니", "저도" 등 금지). 경험담 자리 표시도 넣지 않는다
 - "결론적으로", "다양한 측면에서" 같은 상투적 표현 금지
 - 출처 줄은 쓰지 않는다 (근거 번호로 사이트가 자동으로 붙인다)
 
@@ -228,7 +226,7 @@ ${sources}
 - 16:9 horizontal, pure white background, clean minimal vector or isometric illustration, no text, no letters
 
 5. review: 자동 검수 결과
-- mismatches: 근거 자료끼리 내용이 다르거나, 자료만으로는 확실하지 않아 [확인 필요]로 둔 점 (없으면 빈 배열)
+- mismatches: 근거 자료끼리 내용이 다르거나, 자료가 부족해 본문에서 뺀 내용 (없으면 빈 배열)
 - exaggerations: 과장이나 약속으로 읽힐 문장 (없으면 빈 배열)
 
 # 출력
@@ -340,20 +338,40 @@ export async function POST(request: Request) {
     return Response.json({ error: '초안을 읽지 못했어요. 한 번 더 눌러 주세요.' }, { status: 502 });
   }
 
-  // 본문의 숫자·날짜·금액을 근거 자료와 대조하고, 없는 건 [확인 필요]로 바꿉니다.
+  // 본문을 근거 자료와 대조해, 확인 안 되는 문장·항목·표 행은 통째로 뺍니다.
   const checked = verifyBody(draft.body, evidence);
-  const body = `${checked.body}\n\n${sourceFooter(evidence, checked.usedSources, todayKst())}`;
+  const titles = keepIfNumbersSupported(draft.titles, evidence);
+  const tags = keepIfNumbersSupported(draft.hashtags, evidence);
+
+  // 근거로 확인된 내용이 너무 적으면 초안을 내지 않고 부족한 자료를 알려 줍니다.
+  if (checked.supported < 3) {
+    return Response.json(
+      {
+        error: `근거 자료로 확인되는 내용이 ${checked.supported}개뿐이라 초안을 만들지 않았어요. 가져온 자료 ${evidence.length}개로는 대상·기간·금액 같은 핵심이 확인되지 않아요. 공고문 원문(정부·기관 누리집 공고 본문)을 참고 자료 칸에 붙여 넣고 다시 만들어 주세요.`,
+        removed: checked.removed,
+      },
+      { status: 422 },
+    );
+  }
+
+  const footer = sourceFooter(evidence, checked.usedSources, todayKst());
+  const body = footer ? `${checked.body}\n\n${footer}` : checked.body;
 
   return Response.json({
     ...draft,
+    titles: titles.kept,
+    hashtags: tags.kept,
     body,
     review: {
       ...draft.review,
-      autoFixed: checked.autoFixed,
-      uncited: checked.uncited,
+      removed: [
+        ...checked.removed,
+        ...titles.removed.map((t) => `제목 "${t}" (근거 자료에 없는 숫자)`),
+        ...tags.removed.map((t) => `해시태그 ${t} (근거 자료에 없는 숫자)`),
+      ],
     },
     sources: evidence.map((e) => ({ n: e.n, kind: e.kind, title: e.title, url: e.link, date: e.date, used: checked.usedSources.includes(e.n) })),
     evidenceCount: evidence.length,
-    warnings: findBanned(draft.titles.join('\n') + '\n' + checked.body),
+    warnings: findBanned(titles.kept.join('\n') + '\n' + checked.body),
   });
 }

@@ -60,85 +60,251 @@ export function evidenceBlock(ev: Evidence[]): string {
 
 const norm = (t: string) => t.replace(/[,\s]/g, '');
 
-// 숫자가 들어간 표현: 2026년, 3,000만 원, 30%, 12월 31일, 5개 등
-const NUM_TOKEN = /\d[\d,.]*\s*(?:%|퍼센트|억\s*원|만\s*원|천\s*원|원|억|만|천|명|개|곳|건|년|개월|월|일|시간|세|회|배|kg|㎡|평)?/g;
+// 숫자가 들어간 표현: 2026년, 3,000만 원, 30%, 5개, 6시 등
+const NUM_TOKEN = /\d[\d,.]*\s*(?:%|퍼센트|억\s*원|만\s*원|천\s*원|원|억|만|천|명|개|곳|건|년|개월|월|일|시간|시|분|세|회|배|kg|㎡|평)?/g;
+// 월·일이 함께 쓰인 날짜: 12월 31일
+const DATE_PAIR = /(\d{1,2})\s*월\s*(\d{1,2})\s*일/g;
+// 근거 번호: [3], [1, 12], [8,16], [2-4]
+const CITE = /\[(\d{1,2}(?:\s*[,~\-]\s*\d{1,2})*)\]/g;
+// 글쓴이 경험담처럼 읽히는 표현 (AI가 겪은 일처럼 쓰면 안 됨)
+const EXPERIENCE = /(내\s*경험|제\s*경험|제가\s*(직접|해\s*보|써\s*보|신청해\s*보|받아\s*보)|저도\s|저는\s|직접\s*(해\s*보니|써\s*보니|신청해\s*보니|받아\s*보니)|해\s*보니까|써\s*보니까)/;
+// 근거 번호 없이 남겨도 되는 안내·권유 문장
+const ADVICE = /(해\s*보세요|확인해\s*보세요|확인하세요|참고하세요|챙기세요|놓치지\s*마세요|알아볼게요|살펴볼게요|정리해\s*볼게요|정리했어요|알려\s*드릴게요|도움이\s*되길|바라요)[.!]?$/;
+const INTRO = /(다음과\s*같(습니다|아요)|아래와\s*같(습니다|아요)|정리하면|정리해\s*보면)[.:!]?$/;
+
+function parseCites(seg: string): number[] {
+  const out: number[] = [];
+  for (const part of seg.split(',')) {
+    const r = part.trim().match(/^(\d{1,2})\s*[~\-]\s*(\d{1,2})$/);
+    if (r) {
+      for (let k = Number(r[1]); k <= Number(r[2]) && k - Number(r[1]) < 20; k++) out.push(k);
+    } else if (/^\d{1,2}$/.test(part.trim())) out.push(Number(part.trim()));
+  }
+  return out;
+}
+
+function dateVariants(m: number, d: number): string[] {
+  const mm = String(m).padStart(2, '0');
+  const dd = String(d).padStart(2, '0');
+  return [`${m}월${d}일`, `${m}.${d}`, `${mm}.${dd}`, `${m}/${d}`, `${mm}/${dd}`, `${mm}-${dd}`, `${m}-${d}`];
+}
+
+function tokenVariants(raw: string): string[] {
+  const t = norm(raw);
+  const out = [t];
+  const y = t.match(/^20(\d{2})년$/);
+  if (y) out.push(`'${y[1]}년`, `’${y[1]}년`, `${y[1]}년`);
+  if (t.endsWith('퍼센트')) out.push(t.replace('퍼센트', '%'));
+  if (t.endsWith('%')) out.push(t.replace('%', '퍼센트'));
+  return out;
+}
 
 export type Verified = {
   body: string;
-  autoFixed: string[]; // 근거에 없어서 [확인 필요]로 바꾼 표현
-  uncited: string[]; // 근거 번호 없이 쓴 사실 문장
+  removed: string[]; // 근거가 없어서 뺀 문장·항목·표 행
   usedSources: number[];
+  supported: number; // 근거가 확인돼 남은 사실 문장·항목·행 수
 };
 
-/** 본문을 근거와 대조합니다. 근거에 없는 숫자는 [확인 필요]로 바꿉니다. */
+type CheckResult = { ok: boolean; reason: string; cites: number[] };
+
+/**
+ * 본문을 근거와 대조해, 확인되지 않는 문장·목록 항목·표 행은 통째로 뺍니다.
+ * [확인 필요]·[내 경험] 같은 자리 표시는 남기지 않습니다.
+ */
 export function verifyBody(body: string, ev: Evidence[]): Verified {
   const byN = new Map(ev.map((e) => [e.n, norm(e.text)]));
-  const allText = norm(ev.map((e) => e.text).join(' '));
-  const autoFixed: string[] = [];
-  const uncited: string[] = [];
+  const removed: string[] = [];
   const used = new Set<number>();
+  let supported = 0;
 
-  const lines = body.split('\n').filter((l) => !/^\s*출처\s*[:：]/.test(l) && !/^\s*확인일\s*[:：]/.test(l));
+  const check = (text: string): CheckResult => {
+    const t = text.trim();
+    if (/\[\s*(확인\s*필요|내\s*경험)[^\]]*\]/.test(t)) return { ok: false, reason: '자리 표시만 있는 문장', cites: [] };
+    if (EXPERIENCE.test(t)) return { ok: false, reason: '경험담처럼 읽히는 문장', cites: [] };
 
-  const checkSentence = (sentence: string, isHeading: boolean): string => {
-    // 없는 번호 인용은 지웁니다.
-    let out = sentence.replace(/\[(\d{1,2})\]/g, (m, d) => {
-      const k = Number(d);
-      if (byN.has(k)) {
-        used.add(k);
-        return m;
+    const cites: number[] = [];
+    let badCite = false;
+    for (const m of t.matchAll(CITE)) {
+      for (const k of parseCites(m[1])) {
+        if (byN.has(k)) cites.push(k);
+        else badCite = true;
       }
-      autoFixed.push(`없는 근거 번호 ${m}를 지움`);
-      return '';
-    });
+    }
+    // 오후 6시 → 18시처럼 시각 표기를 맞춰 봅니다.
+    const bare = t
+      .replace(CITE, '')
+      .replace(/오후\s*(\d{1,2})\s*시/g, (_m, h) => `${Number(h) < 12 ? Number(h) + 12 : Number(h)}시`)
+      .replace(/오전\s*(\d{1,2})\s*시/g, '$1시')
+      .trim();
+    const hasNumber = /\d/.test(bare);
 
-    const cites = Array.from(out.matchAll(/\[(\d{1,2})\]/g)).map((m) => Number(m[1]));
-    // 근거 번호가 있으면 그 자료에서, 없으면 모은 자료 전체에서 숫자를 찾습니다.
-    const citedText = cites.length ? cites.map((k) => byN.get(k) ?? '').join(' ') : allText;
+    if (cites.length === 0) {
+      if (!hasNumber && ADVICE.test(bare)) return { ok: true, reason: '안내 문장', cites: [] };
+      return { ok: false, reason: badCite ? '없는 근거 번호' : '근거 번호 없음', cites: [] };
+    }
 
-    // [n] 인용과 [확인 필요]·[내 경험] 같은 괄호는 검사에서 뺍니다.
-    const masked = out.replace(/\[[^\]]*\]/g, (m) => '\u0000'.repeat(m.length));
-    const replacements: { start: number; end: number; text: string }[] = [];
-    for (const m of masked.matchAll(NUM_TOKEN)) {
+    const citedText = cites.map((k) => byN.get(k) ?? '').join(' ');
+    // 날짜는 월·일을 한 묶음으로 맞춰 봅니다.
+    for (const m of bare.matchAll(DATE_PAIR)) {
+      const vars = dateVariants(Number(m[1]), Number(m[2]));
+      if (!vars.some((v) => citedText.includes(v))) return { ok: false, reason: `근거 자료에 없는 날짜 "${m[0]}"`, cites };
+    }
+    const rest = bare.replace(DATE_PAIR, ' ');
+    for (const m of rest.matchAll(NUM_TOKEN)) {
       const raw = m[0].trim();
-      const digits = (raw.match(/\d[\d,.]*/) ?? [''])[0].replace(/,/g, '').replace(/\.$/, '');
-      if (!digits) continue;
-      if (/^\d$/.test(digits) && raw === digits) continue;
-      if (citedText.includes(norm(raw)) || citedText.includes(digits)) continue;
-      replacements.push({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length, text: raw });
+      if (/^\d$/.test(raw)) continue; // 한 자리 숫자 단독은 넘어감
+      if (!tokenVariants(raw).some((v) => citedText.includes(v))) {
+        return { ok: false, reason: `근거 자료에 없는 숫자 "${raw}"`, cites };
+      }
     }
-    for (const r of replacements.reverse()) {
-      out = out.slice(0, r.start) + '[확인 필요]' + out.slice(r.end);
-      autoFixed.push(`"${r.text}" → 근거 자료에 없어서 [확인 필요]로 바꿈`);
-    }
-
-    const t = out.trim();
-    const factShape = /(다|요|니다|음|함)[.!]?$|[0-9]/.test(t);
-    if (!isHeading && cites.length === 0 && factShape && !t.includes('[내 경험') && t.replace(/\[[^\]]*\]/g, '').length > 12) {
-      uncited.push(t.length > 90 ? t.slice(0, 90) + '…' : t);
-    }
-    return out;
+    return { ok: true, reason: '', cites };
   };
 
-  const fixed = lines.map((line) => {
-    const t = line.trim();
-    if (!t) return line;
-    if (t.startsWith('|')) {
-      // 표: 칸마다 검사하되, 같은 줄에 근거 번호가 없으면 줄 전체를 근거 없는 문장으로 봅니다.
-      return checkSentence(line, false);
-    }
-    const isHeading = t.startsWith('■');
-    // 한 줄 안의 문장을 나눠서 하나씩 봅니다. 문장 끝 근거 번호는 그 문장에 붙여 둡니다.
-    const parts = line.split(/(?<=[.!?](?:\[\d{1,2}\])*)\s+/);
-    return parts.map((p) => checkSentence(p, isHeading)).join(' ');
-  });
+  const drop = (text: string, reason: string) => {
+    const t = text.trim().replace(CITE, '').trim();
+    if (t) removed.push(`${t.length > 80 ? t.slice(0, 80) + '…' : t} (${reason})`);
+  };
+  const keep = (r: CheckResult) => {
+    r.cites.forEach((k) => used.add(k));
+    if (r.cites.length) supported++;
+  };
 
-  return { body: fixed.join('\n').replace(/\n{3,}/g, '\n\n').trim(), autoFixed, uncited: uncited.slice(0, 15), usedSources: [...used].sort((a, b) => a - b) };
+  const src = body
+    .split('\n')
+    .filter((l) => !/^\s*(출처|확인일)\s*[:：]?/.test(l.trim()) || l.trim().startsWith('출처가'));
+  const out: string[] = [];
+
+  for (let i = 0; i < src.length; i++) {
+    const line = src[i];
+    const t = line.trim();
+    if (!t) {
+      out.push('');
+      continue;
+    }
+    if (t.startsWith('■')) {
+      out.push(t.replace(/\[\s*(확인\s*필요|내\s*경험)[^\]]*\]/g, '').replace(CITE, '').trim());
+      continue;
+    }
+    if (t.startsWith('|')) {
+      // 표: 첫 줄(머리글)과 구분선은 두고, 나머지 행은 근거가 확인되는 것만 남깁니다.
+      const rows: string[] = [];
+      while (i < src.length && src[i].trim().startsWith('|')) rows.push(src[i++].trim());
+      i--;
+      const isSep = (r: string) => /^\|?\s*:?-{2,}/.test(r.replace(/\|/g, '|').trim().replace(/^\|/, ''));
+      const head = rows[0];
+      const data = rows.slice(1).filter((r) => !isSep(r));
+      const kept = data.filter((r) => {
+        const res = check(r.replace(/\|/g, ' '));
+        if (res.ok && res.cites.length) {
+          keep(res);
+          return true;
+        }
+        drop(r.replace(/\|/g, ' ').replace(/\s+/g, ' '), res.ok ? '근거 번호 없음' : res.reason);
+        return false;
+      });
+      if (kept.length) {
+        const cols = head.split('|').filter((c) => c.trim() !== '').length;
+        out.push(head, '|' + ' --- |'.repeat(Math.max(cols, 1)), ...kept);
+      }
+      continue;
+    }
+    if (/^[-•]\s/.test(t)) {
+      const res = check(t);
+      if (res.ok && res.cites.length) {
+        keep(res);
+        out.push(line);
+      } else drop(t, res.ok ? '근거 번호 없음' : res.reason);
+      continue;
+    }
+    // 문단: 문장마다 확인
+    const parts = t.split(/(?<=[.!?。](?:\s*\[[^\]]*\])*)\s+/);
+    const keptParts = parts.filter((p) => {
+      if (!p.trim()) return false;
+      const res = check(p);
+      if (res.ok) {
+        keep(res);
+        return true;
+      }
+      drop(p, res.reason);
+      return false;
+    });
+    if (keptParts.length) out.push(keptParts.join(' '));
+  }
+
+  // 정리: 내용이 없는 소제목과 뒤에 목록·표가 없는 "다음과 같습니다" 문장을 뺍니다.
+  const lines = out;
+  const next = (from: number) => {
+    for (let j = from; j < lines.length; j++) if (lines[j].trim()) return lines[j].trim();
+    return '';
+  };
+  const noIntro: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (t && INTRO.test(t.replace(CITE, '').trim())) {
+      const n = next(i + 1);
+      if (!n || !(n.startsWith('-') || n.startsWith('•') || n.startsWith('|'))) {
+        drop(t, '뒤에 이어질 목록·표가 근거 없어 빠짐');
+        continue;
+      }
+    }
+    noIntro.push(lines[i]);
+  }
+  const cleaned: string[] = [];
+  for (let i = 0; i < noIntro.length; i++) {
+    const t = noIntro[i].trim();
+    if (t.startsWith('■')) {
+      let n = '';
+      for (let j = i + 1; j < noIntro.length; j++) if (noIntro[j].trim()) { n = noIntro[j].trim(); break; }
+      if (!n || n.startsWith('■')) continue;
+    }
+    cleaned.push(noIntro[i]);
+  }
+  // 근거 번호 중 없는 번호는 지우고, 있는 번호만 남깁니다. 예: [1, 99] → [1]
+  const finalBody = cleaned
+    .join('\n')
+    .replace(CITE, (_m, seg: string) => {
+      const ok = [...new Set(parseCites(seg).filter((k) => byN.has(k)))];
+      return ok.length ? `[${ok.join(', ')}]` : '';
+    })
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  // 최종 본문에 실제로 남은 근거 번호만 출처로 씁니다.
+  const finalUsed = new Set<number>();
+  for (const m of finalBody.matchAll(CITE)) for (const k of parseCites(m[1])) if (byN.has(k)) finalUsed.add(k);
+
+  return {
+    body: finalBody,
+    removed: removed.slice(0, 40),
+    usedSources: [...finalUsed].sort((a, b) => a - b),
+    supported,
+  };
+}
+
+/** 제목·해시태그: 숫자가 들어 있으면 근거 자료 어딘가에 그 숫자가 있어야 남깁니다. */
+export function keepIfNumbersSupported(items: string[], ev: Evidence[]): { kept: string[]; removed: string[] } {
+  const all = norm(ev.map((e) => e.text).join(' '));
+  const kept: string[] = [];
+  const removed: string[] = [];
+  for (const it of items) {
+    let ok = !EXPERIENCE.test(it) && !/\[\s*(확인\s*필요|내\s*경험)/.test(it);
+    for (const m of it.matchAll(DATE_PAIR)) {
+      if (!dateVariants(Number(m[1]), Number(m[2])).some((v) => all.includes(v))) ok = false;
+    }
+    for (const m of it.replace(DATE_PAIR, ' ').matchAll(NUM_TOKEN)) {
+      const raw = m[0].trim();
+      if (/^\d$/.test(raw)) continue;
+      if (!tokenVariants(raw).some((v) => all.includes(v))) ok = false;
+    }
+    (ok ? kept : removed).push(it);
+  }
+  return { kept, removed };
 }
 
 export function sourceFooter(ev: Evidence[], used: number[], today: string): string {
   const list = ev.filter((e) => used.includes(e.n));
-  if (list.length === 0) return `출처: [확인 필요]\n확인일: ${today}`;
+  if (list.length === 0) return '';
   return [
     '출처',
     ...list.map((e) => `[${e.n}] ${e.title}${e.link ? ` - ${e.link}` : ' (공고문 원문)'}`),
