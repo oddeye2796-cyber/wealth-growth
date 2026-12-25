@@ -479,7 +479,7 @@ export function verifyBody(body: string, ev: Evidence[]): Verified {
     const tag = `[${ks.join(', ')}]`;
     const t = text.replace(CITE, '').replace(/\s+\|/g, ' |');
     if (kind === 'row') return t.replace(/\s*\|\s*$/, `${tag} |`);
-    const m = t.match(/^(.*?)([.!?。]?)\s*$/s);
+    const m = t.match(/^([\s\S]*?)([.!?。]?)\s*$/);
     return m ? `${m[1].trimEnd()}${tag}${m[2]}` : `${t}${tag}`;
   };
   const accept = (r: CheckResult) => {
