@@ -416,7 +416,12 @@ export default function DraftTool() {
         setDraft(data as Draft);
         if (!history.includes(keyword.trim())) saveHistory([...history, keyword.trim()]);
       } else if (res.status !== 401) {
-        setError(data.error || '초안을 만들지 못했어요.');
+        setError(
+          data.error ||
+            (res.status === 504
+              ? '서버 처리 시간을 넘겨서 멈췄어요. 한 번 더 눌러 주세요.'
+              : `초안을 만들지 못했어요. (응답 코드 ${res.status})`),
+        );
         setErrorRemoved(Array.isArray(data.removed) ? data.removed : []);
       }
     } catch {
@@ -669,7 +674,7 @@ export default function DraftTool() {
           onChange={(e) => setReference(e.target.value)}
         />
         <button style={{ ...btn, width: '100%', opacity: loading ? 0.6 : 1 }} onClick={generate} disabled={loading}>
-          {loading ? '초안 만드는 중… (최대 2분)' : '초안 만들기'}
+          {loading ? '초안 만드는 중… (최대 3분)' : '초안 만들기'}
         </button>
         {error && <p style={errorText}>{error}</p>}
         {errorRemoved.length > 0 && (

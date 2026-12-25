@@ -4,7 +4,7 @@ import { gatherEvidence, evidenceBlock, verifyBody, keepIfNumbersSupported, sour
 import { naverReady, naverLastError, searchNews, blogCount, trends, type NewsItem, type Trend } from '@/lib/naver';
 
 // AI 응답(웹 검색 포함)을 기다리는 최대 시간 (초)
-export const maxDuration = 120;
+export const maxDuration = 300;
 
 // 글에 들어가면 안 되는 표현. 걸리면 화면에 경고로 보여 줍니다.
 const BANNED: [RegExp, string][] = [
@@ -268,6 +268,18 @@ function findBanned(text: string): string[] {
 // ───────── 요청 처리 ─────────
 
 export async function POST(request: Request) {
+  // 처리 중 오류가 나도 화면에 이유가 보이게, 전체를 감싸서 JSON으로 돌려줍니다.
+  const ctx = { stage: '요청 읽기' };
+  try {
+    return await handle(request, ctx);
+  } catch (e) {
+    const why = e instanceof Error ? e.message.slice(0, 200) : String(e).slice(0, 200);
+    return Response.json({ error: `사이트 처리 중 오류가 났어요 (단계: ${ctx.stage}). 이유: ${why}` }, { status: 500 });
+  }
+}
+
+async function handle(request: Request, ctx: { stage: string }): Promise<Response> {
+  const startedAt = Date.now();
   let input: Record<string, unknown>;
   try {
     input = await request.json();
@@ -289,6 +301,7 @@ export async function POST(request: Request) {
   }
 
   if (input.mode === 'keywords') {
+    ctx.stage = '키워드 추천';
     const topic = typeof input.topic === 'string' ? input.topic.trim().slice(0, 100) : '';
     const exclude = strList(input.exclude, 80).map((k) => k.slice(0, 60));
 
@@ -328,11 +341,18 @@ export async function POST(request: Request) {
   }
 
   // 근거 자료: 형이 붙인 자료 + 네이버 웹문서(공공기관 우선)·뉴스. 이 밖의 사실은 쓰지 않게 합니다.
+  ctx.stage = '근거 자료 모으기';
   const evidence = await gatherEvidence(keyword, title, reference);
-  const result = await generateJson(buildDraftPrompt(keyword, title, evidence), { search: false });
+  ctx.stage = 'Gemini로 초안 쓰기';
+  // 시작부터 170초가 지나면 모델 호출을 멈추고 이유를 돌려줍니다 (서버 한도 300초 안).
+  const result = await generateJson(buildDraftPrompt(keyword, title, evidence), {
+    search: false,
+    deadline: startedAt + 170000,
+  });
   if ('error' in result) {
-    return Response.json({ error: result.error }, { status: result.status });
+    return Response.json({ error: `초안 쓰기 단계에서 멈췄어요. ${result.error}` }, { status: result.status });
   }
+  ctx.stage = '초안 읽기·근거 대조';
   const draft = parseDraft(result.text);
   if (!draft) {
     return Response.json({ error: '초안을 읽지 못했어요. 한 번 더 눌러 주세요.' }, { status: 502 });

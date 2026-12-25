@@ -50,11 +50,17 @@ async function naverFetch(
       way === 'hub'
         ? { 'X-NCP-APIGW-API-KEY-ID': k.id, 'X-NCP-APIGW-API-KEY': k.secret }
         : { 'X-Naver-Client-Id': k.id, 'X-Naver-Client-Secret': k.secret };
-    const res = await fetch(url, {
-      method: init?.method ?? 'GET',
-      headers: init ? { ...auth, 'Content-Type': 'application/json' } : auth,
-      body: init?.body,
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: init?.method ?? 'GET',
+        headers: init ? { ...auth, 'Content-Type': 'application/json' } : auth,
+        body: init?.body,
+        signal: AbortSignal.timeout(10000), // 네이버가 10초 안에 답하지 않으면 넘어갑니다.
+      });
+    } catch {
+      res = new Response(JSON.stringify({ errorMessage: '네이버 응답 시간 초과' }), { status: 504 });
+    }
     if (res.ok) {
       preferred = way;
       return res;

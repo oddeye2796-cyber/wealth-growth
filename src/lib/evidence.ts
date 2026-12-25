@@ -8,9 +8,57 @@ export type Evidence = {
   link: string; // 형이 붙인 자료는 ''
   date: string;
   text: string;
+  full?: boolean; // 페이지 본문까지 가져왔으면 true
 };
 
 const OFFICIAL = /\.(go\.kr|or\.kr|re\.kr)(\/|$)|^https?:\/\/(www\.)?(gov\.kr|bizinfo\.go\.kr|k-startup\.go\.kr)/i;
+
+/** 검색 결과 페이지의 본문 글자를 가져옵니다. 6초 안에 못 받거나 글이 거의 없으면 빈 문자열. */
+async function fetchPageText(link: string, keyword: string): Promise<string> {
+  if (!/^https?:\/\//i.test(link)) return '';
+  try {
+    const res = await fetch(link, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; draft-tool)', Accept: 'text/html,text/plain' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return '';
+    const type = res.headers.get('content-type') || '';
+    if (!/text\/html|text\/plain|xhtml/i.test(type)) return '';
+    const buf = new Uint8Array(await res.arrayBuffer()).slice(0, 1_500_000);
+    let charset = (type.match(/charset=([\w-]+)/i)?.[1] || '').toLowerCase();
+    if (!charset) {
+      const head = new TextDecoder('latin1').decode(buf.slice(0, 4000));
+      charset = (head.match(/charset=["']?([\w-]+)/i)?.[1] || 'utf-8').toLowerCase();
+    }
+    let html: string;
+    try {
+      html = new TextDecoder(charset).decode(buf);
+    } catch {
+      html = new TextDecoder('utf-8').decode(buf);
+    }
+    const text = html
+      .replace(/<(script|style|noscript|svg|nav|footer|header)[\s\S]*?<\/\1>/gi, ' ')
+      .replace(/<br\s*\/?>|<\/(p|div|li|tr|h\d)>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\s*\n\s*/g, '\n')
+      .trim();
+    if (text.length < 200) return '';
+    // 키워드가 처음 나오는 곳 근처부터 3,000자를 씁니다.
+    const word = keyword.split(/\s+/).find((w) => w.length >= 2 && text.includes(w));
+    const at = word ? Math.max(0, text.indexOf(word) - 500) : 0;
+    return text.slice(at, at + 3000);
+  } catch {
+    return '';
+  }
+}
 
 export async function gatherEvidence(keyword: string, title: string, reference: string): Promise<Evidence[]> {
   const out: Evidence[] = [];
@@ -49,12 +97,22 @@ export async function gatherEvidence(keyword: string, title: string, reference: 
     out.push({ n: n++, kind: '뉴스', title: item.title, link: item.link, date: item.date, text: `${item.title}. ${item.summary}` });
     if (out.length >= 22) break;
   }
+
+  // 검색 요약 몇 줄만으로는 근거가 모자라서, 앞쪽 자료 6개(공공기관 우선, 다음 뉴스)는 페이지 본문까지 가져옵니다.
+  const targets = out.filter((e) => e.link).slice(0, 6);
+  const bodies = await Promise.all(targets.map((e) => fetchPageText(e.link, keyword)));
+  targets.forEach((e, i) => {
+    if (bodies[i]) {
+      e.text = `${e.text}\n${bodies[i]}`;
+      e.full = true;
+    }
+  });
   return out;
 }
 
 export function evidenceBlock(ev: Evidence[]): string {
   return ev
-    .map((e) => `[${e.n}] (${e.kind}${e.date ? `, ${e.date}` : ''}) ${e.title}\n${e.text.slice(0, e.kind === '형이 붙인 자료' ? 20000 : 600)}`)
+    .map((e) => `[${e.n}] (${e.kind}${e.date ? `, ${e.date}` : ''}) ${e.title}\n${e.text.slice(0, e.kind === '형이 붙인 자료' ? 20000 : e.full ? 3600 : 600)}`)
     .join('\n\n');
 }
 

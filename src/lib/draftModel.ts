@@ -18,29 +18,52 @@ type GeminiResponse = {
   }[];
 };
 
+type CallResult = { data: GeminiResponse } | { retry: boolean; reason: string; dropThinking?: boolean };
+
 async function callModel(
   model: string,
   apiKey: string,
   prompt: string,
   search: boolean,
-): Promise<{ data: GeminiResponse } | { retry: boolean }> {
+  timeoutMs: number,
+  lightThinking: boolean,
+): Promise<CallResult> {
   // 검색을 켠 2.5 모델은 JSON 강제 옵션을 같이 못 써서, 프롬프트로만 JSON을 요청합니다.
-  const body = search
-    ? { contents: [{ parts: [{ text: prompt }] }], tools: [{ google_search: {} }] }
-    : { contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: 'application/json' } };
+  // 생각(추론)을 길게 하면 시간 한도를 넘기기 쉬워서 짧게 하라고 지정합니다.
+  // Gemini 3 이후는 thinkingLevel, 2.5는 thinkingBudget을 씁니다.
+  const thinkingConfig = /^gemini-2\./.test(model) ? { thinkingBudget: 0 } : { thinkingLevel: 'LOW' };
+  const generationConfig = {
+    ...(search ? {} : { responseMimeType: 'application/json' }),
+    ...(lightThinking ? { thinkingConfig } : {}),
+  };
+  const body = {
+    contents: [{ parts: [{ text: prompt }] }],
+    ...(search ? { tools: [{ google_search: {} }] } : {}),
+    ...(Object.keys(generationConfig).length ? { generationConfig } : {}),
+  };
   let res: Response;
   try {
     res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
     });
-  } catch {
-    return { retry: true };
+  } catch (e) {
+    const timedOut = e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError');
+    // 시간 초과는 같은 모델로 다시 해도 오래 걸리니 다음 모델로 넘어갑니다.
+    return timedOut ? { retry: false, reason: `${Math.round(timeoutMs / 1000)}초 안에 답이 없음` } : { retry: true, reason: '연결 실패' };
   }
-  if (res.status >= 500) return { retry: true };
-  if (!res.ok) return { retry: false }; // 429(무료 사용량 초과)·권한 없음 등: 다음 모델로
-  return { data: (await res.json()) as GeminiResponse };
+  if (res.status >= 500) return { retry: true, reason: `Gemini 서버 오류 ${res.status}` };
+  if (res.status === 429) return { retry: false, reason: '무료 사용량 초과(429)' };
+  // 생각 설정을 모델이 받지 않으면(400) 설정을 빼고 한 번 더 시도합니다.
+  if (res.status === 400 && lightThinking) return { retry: true, reason: '설정 거절(400)', dropThinking: true };
+  if (!res.ok) return { retry: false, reason: `거절됨(${res.status})` };
+  try {
+    return { data: (await res.json()) as GeminiResponse };
+  } catch {
+    return { retry: false, reason: '응답을 읽지 못함' };
+  }
 }
 
 function textOf(data: GeminiResponse): string {
@@ -66,17 +89,30 @@ async function tryModels(
   apiKey: string,
   prompt: string,
   search: boolean,
+  deadline: number,
+  reasons: string[],
 ): Promise<{ text: string; searched: boolean; sources: Source[] } | null> {
   for (const model of models) {
+    let light = true;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const r = await callModel(model, apiKey, prompt, search);
+      const left = deadline - Date.now();
+      if (left < 8000) {
+        reasons.push(`${model}: 남은 시간이 없어 건너뜀`);
+        return null;
+      }
+      const r = await callModel(model, apiKey, prompt, search, Math.min(80000, left - 3000), light);
       if ('retry' in r) {
-        if (!r.retry) break;
-        await new Promise((ok) => setTimeout(ok, 2000));
+        if (!r.retry || attempt === 1) {
+          reasons.push(`${model}: ${r.reason}`);
+          break;
+        }
+        if (r.dropThinking) light = false;
+        else await new Promise((ok) => setTimeout(ok, 2000));
         continue;
       }
       const text = textOf(r.data);
       if (text) return { text, searched: search, sources: search ? sourcesOf(r.data) : [] };
+      reasons.push(`${model}: 빈 답`);
       break;
     }
   }
@@ -90,8 +126,11 @@ async function tryModels(
  */
 export async function generateJson(
   prompt: string,
-  opts: { search: boolean; plainPrompt?: string },
+  opts: { search: boolean; plainPrompt?: string; deadline?: number },
 ): Promise<ModelResult> {
+  // deadline: 이 시각(ms)까지 답을 못 받으면 멈추고 이유를 돌려줍니다. 기본은 지금부터 100초.
+  const deadline = opts.deadline ?? Date.now() + 100000;
+  const reasons: string[] = [];
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return {
@@ -100,13 +139,13 @@ export async function generateJson(
     };
   }
   if (opts.search) {
-    const found = await tryModels(SEARCH_MODELS, apiKey, prompt, true);
+    const found = await tryModels(SEARCH_MODELS, apiKey, prompt, true, deadline, reasons);
     if (found) return found;
   }
-  const plain = await tryModels(PLAIN_MODELS, apiKey, opts.plainPrompt ?? prompt, false);
+  const plain = await tryModels(PLAIN_MODELS, apiKey, opts.plainPrompt ?? prompt, false, deadline, reasons);
   if (plain) return plain;
   return {
-    error: 'Gemini가 응답하지 않았어요. 무료 사용량이 다 찼을 수 있으니 잠시 뒤 다시 해 주세요.',
+    error: `Gemini가 초안을 돌려주지 않았어요. 모델별 이유: ${reasons.join(' / ') || '알 수 없음'}. 무료 사용량 초과라면 잠시 뒤, 시간 초과라면 한 번 더 눌러 주세요.`,
     status: 502,
   };
 }
