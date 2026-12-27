@@ -411,7 +411,10 @@ export default function DraftTool() {
     setDraft(null);
     setLoading(true);
     try {
-      const { res, data } = await post({ keyword, title, reference });
+      // 썸네일 화풍·구도가 매번 달라지게 순번을 하나씩 올려 보냅니다.
+      const variant = (Number(localStorage.getItem('draftTool.thumbVariant')) || 0) + 1;
+      localStorage.setItem('draftTool.thumbVariant', String(variant));
+      const { res, data } = await post({ keyword, title, reference, variant });
       if (res.ok) {
         setDraft(data as Draft);
         if (!history.includes(keyword.trim())) saveHistory([...history, keyword.trim()]);

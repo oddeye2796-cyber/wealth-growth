@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'crypto';
 import { generateJson } from '@/lib/draftModel';
+import { pickLook, finalizeThumb, type ThumbLook } from '@/lib/thumbnail';
 import { gatherEvidence, evidenceBlock, verifyBody, keepIfNumbersSupported, sourceFooter, type Evidence } from '@/lib/evidence';
 import { naverReady, naverLastError, searchNews, blogCount, trends, type NewsItem, type Trend } from '@/lib/naver';
 
@@ -178,7 +179,7 @@ function parseKeywords(text: string, max = 3): KeywordIdea[] {
 
 // ───────── 모드 B: 초안 ─────────
 
-function buildDraftPrompt(keyword: string, title: string, ev: Evidence[], officialName: string): string {
+function buildDraftPrompt(keyword: string, title: string, ev: Evidence[], officialName: string, look: ThumbLook): string {
   const sources = ev.length
     ? `# 근거 자료 (이 목록 밖의 사실은 쓰지 않는다)\n${evidenceBlock(ev)}`
     : '# 근거 자료\n없음. 사실(대상·조건·기간·금액·기관명 등)은 하나도 쓰지 않는다.';
@@ -234,8 +235,13 @@ ${sources}
 
 3. hashtags: 해시태그 10개 (# 붙여서)
 
-4. thumbnailPrompt: 썸네일 이미지용 영어 프롬프트 한 줄
-- 16:9 horizontal, pure white background, clean minimal vector or isometric illustration, no text, no letters
+4. thumbnailPrompt: 썸네일 이미지용 영어 프롬프트 한 줄 (40~70단어)
+- 맨 앞에 이 글만의 핵심 소재를 구체적인 사물·장면 2~3개로 쓴다. 키워드를 그대로 옮기지 말고, 본문에 나온 대상·사용처·신청 방법 등을 보여 주는 물건이나 장면으로 바꾼다 (예: 장바구니에 담긴 채소와 우유, 주민센터 창구, 스마트폰 신청 화면을 든 손)
+- 이번 글의 화풍: ${look.style}
+- 구도: ${look.composition}
+- 색: ${look.palette}, 배경: ${look.background}
+- 16:9 horizontal, no text, no letters, no numbers, no logos
+- 실제 기관 로고·캐릭터·인물 얼굴은 넣지 않는다
 
 5. review: 자동 검수 결과
 - mismatches: 근거 자료끼리 내용이 다르거나, 자료가 부족해 본문에서 뺀 내용 (없으면 빈 배열)
@@ -358,7 +364,9 @@ async function handle(request: Request, ctx: { stage: string }): Promise<Respons
   const evidence = gathered.evidence;
   ctx.stage = 'Gemini로 초안 쓰기';
   // 시작부터 170초가 지나면 모델 호출을 멈추고 이유를 돌려줍니다 (서버 한도 300초 안).
-  const prompt = buildDraftPrompt(keyword, title, evidence, gathered.officialName);
+  // 썸네일 화풍·구도는 화면이 보내는 순번으로 돌려 써서 글마다 달라지게 합니다.
+  const look = pickLook(typeof input.variant === 'number' ? input.variant : NaN);
+  const prompt = buildDraftPrompt(keyword, title, evidence, gathered.officialName, look);
   const result = await generateJson(prompt, { search: false, deadline: startedAt + 170000 });
   if ('error' in result) {
     return Response.json({ error: `초안 쓰기 단계에서 멈췄어요. ${result.error}` }, { status: result.status });
@@ -419,6 +427,7 @@ async function handle(request: Request, ctx: { stage: string }): Promise<Respons
 
   return Response.json({
     ...draft,
+    thumbnailPrompt: finalizeThumb(draft.thumbnailPrompt, look),
     titles: titles.kept,
     hashtags: tags.kept,
     body,
