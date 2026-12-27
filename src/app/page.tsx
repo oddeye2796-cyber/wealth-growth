@@ -17,6 +17,7 @@ type Draft = {
   body: string;
   hashtags: string[];
   thumbnailPrompt: string;
+  thumbnailNote?: string;
   review: { mismatches: string[]; exaggerations: string[]; removed: string[]; gaps?: string[]; rewritten?: boolean };
   warnings: string[];
   sources: EvidenceSource[];
@@ -726,7 +727,7 @@ export default function DraftTool() {
 
           <div style={box}>
             <SectionTitle n={4} text="썸네일 이미지 프롬프트" right={<CopyButton text={draft.thumbnailPrompt} />} />
-            <div style={{ marginBottom: '0.5rem' }}>{draft.thumbnailPrompt || '없음'}</div>
+            <div style={{ marginBottom: '0.5rem' }}>{draft.thumbnailPrompt || draft.thumbnailNote || '없음'}</div>
             <p style={muted}>
               Gemini 앱에 &quot;이 프롬프트로 이미지 만들어줘&quot;와 함께 붙여 넣으면 그림을 만들어 줘요. (사이트에서 바로 그리는 건 무료 API로는 안 돼요)
             </p>

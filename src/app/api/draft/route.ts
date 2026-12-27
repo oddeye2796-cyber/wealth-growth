@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'crypto';
 import { generateJson } from '@/lib/draftModel';
-import { pickLook, finalizeThumb, type ThumbLook } from '@/lib/thumbnail';
+import { pickLook, buildThumbPrompt, type ThumbLook } from '@/lib/thumbnail';
 import { gatherEvidence, evidenceBlock, verifyBody, keepIfNumbersSupported, sourceFooter, type Evidence } from '@/lib/evidence';
 import { naverReady, naverLastError, searchNews, blogCount, trends, type NewsItem, type Trend } from '@/lib/naver';
 
@@ -235,12 +235,10 @@ ${sources}
 
 3. hashtags: 해시태그 10개 (# 붙여서)
 
-4. thumbnailPrompt: 썸네일 이미지용 영어 프롬프트 한 줄 (40~70단어)
-- 맨 앞에 이 글만의 핵심 소재를 구체적인 사물·장면 2~3개로 쓴다. 키워드를 그대로 옮기지 말고, 본문에 나온 대상·사용처·신청 방법 등을 보여 주는 물건이나 장면으로 바꾼다 (예: 장바구니에 담긴 채소와 우유, 주민센터 창구, 스마트폰 신청 화면을 든 손)
-- 이번 글의 화풍: ${look.style}
-- 구도: ${look.composition}
-- 색: ${look.palette}, 배경: ${look.background}
-- 16:9 horizontal, no text, no letters, no numbers, no logos
+4. thumbnailScene: 썸네일에 그릴 장면을 영어로 20~40단어 (장면만 쓴다)
+- 이 글만의 핵심 소재가 보이는 구체적인 사물·상황 2~3개를 쓴다. 키워드를 그대로 옮기지 말고, 본문에 나온 대상·사용처·신청 방법 등을 보여 주는 물건이나 장면으로 바꾼다 (예: 장바구니에 담긴 채소와 우유, 주민센터 창구, 스마트폰 신청 화면을 든 손)
+- 이번 글의 구도: ${look.composition}. 강조색: ${look.palette}
+- 화풍·배경색·화면 비율·글자 금지 같은 규격은 쓰지 않는다 (사이트가 형이 정한 규격을 붙인다)
 - 실제 기관 로고·캐릭터·인물 얼굴은 넣지 않는다
 
 5. review: 자동 검수 결과
@@ -249,7 +247,7 @@ ${sources}
 
 # 출력
 설명 없이 아래 JSON 하나로만 답한다.
-{"titles": [...], "body": "...", "hashtags": [...], "thumbnailPrompt": "...", "review": {"mismatches": [...], "exaggerations": [...]}}`;
+{"titles": [...], "body": "...", "hashtags": [...], "thumbnailScene": "...", "review": {"mismatches": [...], "exaggerations": [...]}}`;
 }
 
 type Draft = {
@@ -270,7 +268,12 @@ function parseDraft(text: string): Draft | null {
     titles: strList(obj.titles, 5),
     body,
     hashtags: strList(obj.hashtags, 10).map((h) => (h.startsWith('#') ? h : `#${h}`)),
-    thumbnailPrompt: typeof obj.thumbnailPrompt === 'string' ? obj.thumbnailPrompt.trim() : '',
+    thumbnailPrompt:
+      typeof obj.thumbnailScene === 'string'
+        ? obj.thumbnailScene.trim()
+        : typeof obj.thumbnailPrompt === 'string'
+          ? obj.thumbnailPrompt.trim()
+          : '',
     review: { mismatches: strList(review.mismatches, 20), exaggerations: strList(review.exaggerations, 20) },
   };
 }
@@ -427,7 +430,11 @@ async function handle(request: Request, ctx: { stage: string }): Promise<Respons
 
   return Response.json({
     ...draft,
-    thumbnailPrompt: finalizeThumb(draft.thumbnailPrompt, look),
+    // 장면이 비었거나 규격 문구만 베껴 왔으면 그대로 내보내지 않습니다.
+    thumbnailPrompt: buildThumbPrompt(draft.thumbnailPrompt, look) ?? '',
+    thumbnailNote: buildThumbPrompt(draft.thumbnailPrompt, look)
+      ? ''
+      : 'Gemini가 이 글의 장면을 쓰지 않아서 썸네일 프롬프트를 만들지 못했어요. 초안을 한 번 더 만들어 주세요.',
     titles: titles.kept,
     hashtags: tags.kept,
     body,
