@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { blogIdOf, matchPosted } from '@/lib/posted';
 
 type Source = { title: string; url: string };
 type KeywordIdea = {
@@ -28,6 +29,13 @@ type EvidenceSource = { n: number; kind: string; title: string; url: string; dat
 const PW_KEY = 'draftTool.password';
 const KW_KEY = 'draftTool.keywords';
 const HISTORY_KEY = 'draftTool.recommended';
+const BLOG_KEY = 'draftTool.blog';
+const POSTED_KEY = 'draftTool.postedTitles'; // 블로그에서 자동으로 읽어 쌓아 둔 글 제목
+const PASTED_KEY = 'draftTool.pastedTitles'; // 형이 직접 붙여 넣은 글 제목
+const DEFAULT_BLOG = 'https://blog.naver.com/bluewish27';
+
+type BlogStatus = { read: number; latest: string; error: string; at: string } | null;
+type Excluded = { keyword: string; title: string; by: 'code' | 'gemini' };
 
 const TREND_LABEL: Record<string, string> = {
   up: '최근 검색 늘어나는 중',
@@ -293,6 +301,14 @@ export default function DraftTool() {
   const [kwLoading, setKwLoading] = useState(false);
   const [kwError, setKwError] = useState('');
 
+  const [blog, setBlog] = useState(DEFAULT_BLOG);
+  const [postedTitles, setPostedTitles] = useState<string[]>([]);
+  const [pasted, setPasted] = useState('');
+  const [blogStatus, setBlogStatus] = useState<BlogStatus>(null);
+  const [blogLoading, setBlogLoading] = useState(false);
+  const [excluded, setExcluded] = useState<Excluded[]>([]);
+  const [judged, setJudged] = useState(true);
+
   const [keyword, setKeyword] = useState('');
   const [title, setTitle] = useState('');
   const [reference, setReference] = useState('');
@@ -314,6 +330,9 @@ export default function DraftTool() {
     };
     setKeywords(readList(KW_KEY));
     setHistory(readList(HISTORY_KEY));
+    setPostedTitles(readList(POSTED_KEY));
+    setPasted(localStorage.getItem(PASTED_KEY) || '');
+    setBlog(localStorage.getItem(BLOG_KEY) || DEFAULT_BLOG);
     const savedPw = localStorage.getItem(PW_KEY);
     if (savedPw) {
       setPassword(savedPw);
@@ -325,6 +344,50 @@ export default function DraftTool() {
   function saveKeywords(list: string[]) {
     setKeywords(list);
     localStorage.setItem(KW_KEY, JSON.stringify(list));
+  }
+
+  // 붙여 넣은 제목은 한 줄에 하나씩
+  const pastedList = pasted.split('\n').map((t) => t.trim()).filter(Boolean);
+  const allPosted = Array.from(new Set([...postedTitles, ...pastedList]));
+  const overlap = keyword.trim() ? matchPosted(keyword, allPosted) : null;
+
+  function rememberPosted(titles: string[]) {
+    if (!titles.length) return;
+    const merged = Array.from(new Set([...titles, ...postedTitles])).slice(0, 500);
+    setPostedTitles(merged);
+    localStorage.setItem(POSTED_KEY, JSON.stringify(merged));
+  }
+
+  function nowLabel(): string {
+    return new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+  }
+
+  function showBlog(read: string[], error: string) {
+    setBlogStatus({ read: read.length, latest: read[0] || '', error, at: nowLabel() });
+    rememberPosted(read);
+  }
+
+  async function loadPosts() {
+    if (!blogIdOf(blog)) {
+      setBlogStatus({ read: 0, latest: '', error: '블로그 주소를 읽지 못했어요. blog.naver.com/아이디 형태로 넣어 주세요.', at: nowLabel() });
+      return;
+    }
+    localStorage.setItem(BLOG_KEY, blog.trim());
+    setBlogLoading(true);
+    try {
+      const { res, data } = await post({ mode: 'posts', blogId: blog });
+      if (res.ok) showBlog(Array.isArray(data.titles) ? data.titles : [], typeof data.error === 'string' ? data.error : '');
+      else if (res.status !== 401) setBlogStatus({ read: 0, latest: '', error: data.error || '글 목록을 읽지 못했어요.', at: nowLabel() });
+    } catch {
+      setBlogStatus({ read: 0, latest: '', error: '연결이 끊겼어요. 다시 눌러 주세요.', at: nowLabel() });
+    } finally {
+      setBlogLoading(false);
+    }
+  }
+
+  function savePasted(v: string) {
+    setPasted(v);
+    localStorage.setItem(PASTED_KEY, v);
   }
 
   function saveHistory(list: string[]) {
@@ -380,10 +443,17 @@ export default function DraftTool() {
   async function recommend() {
     setKwError('');
     setIdeas([]);
+    setExcluded([]);
     setKwLoading(true);
     try {
       const exclude = Array.from(new Set([...keywords, ...history]));
-      const { res, data } = await post({ mode: 'keywords', topic, exclude });
+      if (blogIdOf(blog)) localStorage.setItem(BLOG_KEY, blog.trim());
+      const { res, data } = await post({ mode: 'keywords', topic, exclude, blogId: blog, postedTitles: allPosted });
+      if (data.blog && typeof data.blog === 'object') {
+        showBlog(Array.isArray(data.blog.read) ? data.blog.read : [], typeof data.blog.error === 'string' ? data.blog.error : '');
+      }
+      if (Array.isArray(data.excluded)) setExcluded(data.excluded);
+      setJudged(data.judged !== false);
       if (res.ok) {
         const list: KeywordIdea[] = Array.isArray(data.keywords) ? data.keywords : [];
         setIdeas(list);
@@ -472,7 +542,7 @@ export default function DraftTool() {
       <div style={box}>
         <label style={label} htmlFor="topic">오늘 키워드 추천 받기</label>
         <p style={{ ...muted, marginBottom: '0.5rem' }}>
-          네이버 최신 뉴스에서 후보를 뽑고, 블로그 글 수(경쟁)와 검색 추세로 순위를 매겨 일상/생활 5개, IT/컴퓨터 3개를 보여 줘요. 위에 있을수록 경쟁이 적고 검색이 느는 키워드예요. 이미 추천받았거나 목록에 있는 키워드는 빼요. 원하는 방향이 있으면 적어 주세요(비워도 돼요).
+          네이버 최신 뉴스에서 후보를 뽑고, 블로그 글 수(경쟁)와 검색 추세로 순위를 매겨 일상/생활 5개, IT/컴퓨터 3개를 보여 줘요. 위에 있을수록 경쟁이 적고 검색이 느는 키워드예요. 이미 추천받았거나 목록에 있는 키워드, 블로그에 이미 쓴 글과 같은 주제는 빼요. 원하는 방향이 있으면 적어 주세요(비워도 돼요).
         </p>
         <div style={{ display: 'flex', gap: '0.5rem' }}>
           <input
@@ -484,10 +554,65 @@ export default function DraftTool() {
             onKeyDown={(e) => e.key === 'Enter' && !kwLoading && recommend()}
           />
           <button style={{ ...btn, opacity: kwLoading ? 0.6 : 1 }} onClick={recommend} disabled={kwLoading}>
-            {kwLoading ? '찾는 중… (최대 1분)' : '추천 받기'}
+            {kwLoading ? '찾는 중… (1~2분)' : '추천 받기'}
           </button>
         </div>
+        <div style={{ marginTop: '0.9rem', paddingTop: '0.9rem', borderTop: '1px solid var(--card-border)' }}>
+          <label style={label} htmlFor="blog">내 블로그 (이미 쓴 글과 겹치는 주제는 추천에서 빼요)</label>
+          <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <input id="blog" style={input} value={blog} onChange={(e) => setBlog(e.target.value)} placeholder="https://blog.naver.com/아이디" />
+            <button style={{ ...smallBtn, whiteSpace: 'nowrap', opacity: blogLoading ? 0.6 : 1 }} onClick={loadPosts} disabled={blogLoading}>
+              {blogLoading ? '읽는 중…' : '글 목록 읽기'}
+            </button>
+          </div>
+          {blogStatus && (
+            <p style={{ ...muted, marginTop: '0.4rem', color: blogStatus.error ? '#fbbf24' : undefined }}>
+              {blogStatus.error
+                ? `${blogStatus.at} 블로그 글 목록을 자동으로 못 읽었어요. 이유: ${blogStatus.error}`
+                : `${blogStatus.at} 블로그에서 글 ${blogStatus.read}개를 읽었어요. 가장 최근 글: "${blogStatus.latest}"`}
+            </p>
+          )}
+          <p style={{ ...muted, marginTop: '0.3rem' }}>
+            대조에 쓰는 글 제목 {allPosted.length}개 (자동으로 읽어 모아 둔 {postedTitles.length}개, 직접 붙여 넣은 {pastedList.length}개). 블로그는 최근 글만 알려 줄 수 있어서, 한 번 읽은 제목은 이 브라우저에 계속 모아 둬요.
+          </p>
+          <details style={{ marginTop: '0.4rem' }}>
+            <summary style={{ ...muted, cursor: 'pointer' }}>자동으로 못 읽을 때: 글 제목 직접 붙여 넣기</summary>
+            <textarea
+              style={{ ...input, minHeight: 110, marginTop: '0.5rem', fontFamily: 'inherit' }}
+              placeholder={'한 줄에 글 제목 하나씩\n예: 농식품 바우처 신청 방법 총정리'}
+              value={pasted}
+              onChange={(e) => savePasted(e.target.value)}
+            />
+          </details>
+        </div>
+
         {kwError && <p style={errorText}>{kwError}</p>}
+        {(ideas.length > 0 || excluded.length > 0) && (
+          <div style={{ marginTop: '0.75rem' }}>
+            {allPosted.length === 0 && (
+              <p style={{ ...muted, color: '#fbbf24' }}>
+                대조할 글 제목이 없어서, 이번 추천은 이미 쓴 글과 비교하지 않았어요.
+              </p>
+            )}
+            {allPosted.length > 0 && !judged && (
+              <p style={{ ...muted, color: '#fbbf24' }}>
+                이번엔 Gemini 비교가 실패해서 글자 비교로만 걸렀어요. 표현이 많이 다른 같은 주제는 남았을 수 있어요.
+              </p>
+            )}
+            {excluded.length > 0 && (
+              <details>
+                <summary style={{ ...muted, cursor: 'pointer' }}>이미 쓴 글과 겹쳐서 뺀 후보 {excluded.length}개</summary>
+                <ul style={{ paddingLeft: '1.2rem', fontSize: '0.9rem', marginTop: '0.4rem' }}>
+                  {excluded.map((x) => (
+                    <li key={x.keyword}>
+                      {x.keyword} <span style={muted}>→ 겹친 글: "{x.title}"</span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
+        )}
 
         {ideas.length > 0 && (
           <div style={{ marginTop: '1rem' }}>
@@ -661,6 +786,11 @@ export default function DraftTool() {
           value={keyword}
           onChange={(e) => setKeyword(e.target.value)}
         />
+        {overlap && (
+          <p style={{ ...muted, color: '#fbbf24', marginTop: '-0.4rem', marginBottom: '0.75rem' }}>
+            이미 쓴 글과 주제가 겹칠 수 있어요: "{overlap.title}". 그래도 만들 수는 있어요.
+          </p>
+        )}
         <label style={label} htmlFor="title">제목 (선택)</label>
         <input
           id="title"

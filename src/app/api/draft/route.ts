@@ -3,6 +3,7 @@ import { generateJson } from '@/lib/draftModel';
 import { pickLook, buildThumbPrompt, type ThumbLook } from '@/lib/thumbnail';
 import { gatherEvidence, evidenceBlock, verifyBody, keepIfNumbersSupported, sourceFooter, type Evidence } from '@/lib/evidence';
 import { naverReady, naverLastError, searchNews, blogCount, trends, type NewsItem, type Trend } from '@/lib/naver';
+import { readBlogTitles, matchPosted, blogIdOf } from '@/lib/posted';
 
 // AI 응답(웹 검색 포함)을 기다리는 최대 시간 (초)
 export const maxDuration = 300;
@@ -54,7 +55,13 @@ const strList = (v: unknown, max: number): string[] =>
 
 // ───────── 모드 A: 키워드 추천 ─────────
 
-function buildKeywordPrompt(topic: string, exclude: string[]): string {
+function postedBlock(posted: string[]): string {
+  if (!posted.length) return '';
+  return `- 아래는 형이 블로그에 이미 올린 글 제목이다. 같은 사업·제도·주제는 표현이 달라도 제외한다. 같은 분야라도 다른 사업·제도는 추천해도 된다:
+${posted.slice(0, 120).map((t) => `  - ${t}`).join('\n')}`;
+}
+
+function buildKeywordPrompt(topic: string, exclude: string[], posted: string[] = []): string {
   return `# 역할
 너는 네이버 블로그(일상/생활, IT/컴퓨터 분야)의 공개 정부 지원사업 공고·생활 제도 해설 글을 기획하는 편집 보조자다.
 ${COMMON_RULES}
@@ -66,6 +73,7 @@ ${topic ? `형이 원하는 주제 방향: ${topic}\n` : ''}오늘 날짜 기준
 - 제외: 재테크 일반, 개별 종목/수익률 추천, 과장형 이슈 키워드
 - 아래 이미 다룬 키워드와 같거나 비슷한 주제는 제외:
 ${exclude.length ? exclude.map((k) => `  - ${k}`).join('\n') : '  - (없음)'}
+${postedBlock(posted)}
 - 웹 검색을 쓸 수 있으면 지금 실제로 공고 중이거나 곧 공고될 사업·제도를 우선한다. 날짜·금액을 지어내지 않는다.
 
 각 키워드마다:
@@ -91,7 +99,7 @@ type KeywordIdea = {
 const LIFE_QUERIES = ['정부 지원사업 신청 접수', '지원금 신청 방법', '제도 개편 시행'];
 const IT_QUERIES = ['스마트공장 지원사업 공고', 'AI 바우처 공고', '중소기업 업무 자동화 지원'];
 
-function buildNaverKeywordPrompt(news: NewsItem[], topic: string, exclude: string[]): string {
+function buildNaverKeywordPrompt(news: NewsItem[], topic: string, exclude: string[], posted: string[] = [], want = { life: 7, it: 4 }): string {
   const list = news.map((n, i) => `[${i}] ${n.date} ${n.title} — ${n.summary}`).join('\n');
   return `# 역할
 너는 네이버 블로그(일상/생활, IT/컴퓨터 분야)의 공개 정부 지원사업 공고·생활 제도 해설 글을 기획하는 편집 보조자다.
@@ -102,12 +110,13 @@ ${list}
 
 # 할 일
 오늘 날짜: ${todayKst()}
-${topic ? `형이 원하는 주제 방향: ${topic}\n` : ''}위 기사에 실제로 나온 사업·제도만 바탕으로, 사람들이 네이버에서 검색할 만한 세부 키워드 후보 11개를 뽑는다.
-- 일상/생활(생활 제도·일반 정부 지원사업 공개 공고) 7개, IT/컴퓨터(스마트공장·AI 바우처·업무 자동화 등) 4개
+${topic ? `형이 원하는 주제 방향: ${topic}\n` : ''}위 기사에 실제로 나온 사업·제도만 바탕으로, 사람들이 네이버에서 검색할 만한 세부 키워드 후보 ${want.life + want.it}개를 뽑는다.
+- 일상/생활(생활 제도·일반 정부 지원사업 공개 공고) ${want.life}개, IT/컴퓨터(스마트공장·AI 바우처·업무 자동화 등) ${want.it}개
 - 키워드는 2~4단어 검색어 형태 (예: "청년 월세 지원 신청 방법")
 - 제외: 재테크 일반, 개별 종목/수익률, 과장형 이슈, 기사에 근거가 없는 주제
 - 아래 이미 다룬 키워드와 같거나 비슷한 주제는 제외:
 ${exclude.length ? exclude.map((k) => `  - ${k}`).join('\n') : '  - (없음)'}
+${postedBlock(posted)}
 - 날짜·금액을 지어내지 않는다
 
 각 후보마다:
@@ -128,7 +137,64 @@ function score(i: KeywordIdea): number {
   return TREND_WEIGHT[i.trend ?? 'unknown'] / Math.log10(count + 10);
 }
 
-async function recommendWithNaver(topic: string, exclude: string[]) {
+type Excluded = { keyword: string; title: string; by: 'code' | 'gemini' };
+
+// Gemini에게 후보마다 "이미 쓴 글과 같은 사업·제도인지"를 묻습니다. 실패하면 null (글자 비교만 씁니다).
+async function judgeSamePosts(keywords: string[], posted: string[]): Promise<Map<number, string> | null> {
+  if (!keywords.length || !posted.length) return new Map();
+  const prompt = `# 할 일
+아래 "후보 키워드"마다, "이미 올린 글" 중 같은 사업·제도·주제를 다룬 글이 있는지 판단한다.
+- 같다: 같은 사업·제도를 다룸 (표현·순서·연도·"신청 방법"/"사용처" 같은 세부 각도가 달라도 같은 사업이면 같다)
+- 다르다: 같은 분야라도 다른 사업·제도 (예: "청년 월세 지원"과 "청년 전세대출 이자 지원"은 다르다)
+- 애매하면 다르다로 본다
+
+# 이미 올린 글
+${posted.slice(0, 150).map((t, i) => `(${i}) ${t}`).join('\n')}
+
+# 후보 키워드
+${keywords.map((k, i) => `[${i}] ${k}`).join('\n')}
+
+# 출력
+설명 없이 JSON 하나로만 답한다. 같은 글이 있는 후보만 넣는다.
+{"same": [{"candidate": 0, "post": 3}]}`;
+  const r = await generateJson(prompt, { search: false, deadline: Date.now() + 40000 });
+  if ('error' in r) return null;
+  const obj = parseJsonLoose(r.text);
+  if (!obj || !Array.isArray(obj.same)) return null;
+  const out = new Map<number, string>();
+  for (const x of obj.same as Record<string, unknown>[]) {
+    const c = Number(x?.candidate);
+    const p = Number(x?.post);
+    if (Number.isInteger(c) && c >= 0 && c < keywords.length && Number.isInteger(p) && p >= 0 && p < posted.length) {
+      out.set(c, posted[p]);
+    }
+  }
+  return out;
+}
+
+/** 이미 쓴 글과 겹치는 후보를 뺍니다. 글자 비교로 먼저 빼고, 남은 것은 Gemini에게 한 번 더 묻습니다. */
+async function dropPosted(cands: KeywordIdea[], posted: string[]): Promise<{ kept: KeywordIdea[]; excluded: Excluded[]; judged: boolean }> {
+  if (!posted.length) return { kept: cands, excluded: [], judged: false };
+  const excluded: Excluded[] = [];
+  const rest: KeywordIdea[] = [];
+  for (const c of cands) {
+    const m = matchPosted(c.keyword, posted);
+    if (m) excluded.push({ keyword: c.keyword, title: m.title, by: 'code' });
+    else rest.push(c);
+  }
+  const same = await judgeSamePosts(rest.map((c) => c.keyword), posted);
+  const kept = rest.filter((c, i) => {
+    const t = same?.get(i);
+    if (t) excluded.push({ keyword: c.keyword, title: t, by: 'gemini' });
+    return !t;
+  });
+  return { kept, excluded, judged: same !== null };
+}
+
+const isIt = (c: KeywordIdea) => c.category.includes('IT');
+const WANT = { life: 5, it: 3 };
+
+async function recommendWithNaver(topic: string, exclude: string[], posted: string[]) {
   const queries = [...(topic ? [topic] : []), ...LIFE_QUERIES, ...IT_QUERIES];
   const batches = await Promise.all(queries.map((q) => searchNews(q, 8)));
   const seen = new Set<string>();
@@ -139,27 +205,57 @@ async function recommendWithNaver(topic: string, exclude: string[]) {
     news.push(n);
   }
   if (news.length === 0) return null;
+  const newsList = news.slice(0, 50);
 
-  const result = await generateJson(buildNaverKeywordPrompt(news.slice(0, 50), topic, exclude), { search: false });
+  // 이미 쓴 글이 있으면 빠질 몫까지 생각해 후보를 넉넉히 받습니다.
+  const first = posted.length ? { life: 10, it: 6 } : { life: 7, it: 4 };
+  const result = await generateJson(buildNaverKeywordPrompt(newsList, topic, exclude, posted, first), { search: false });
   if ('error' in result) return { error: result.error, status: result.status };
-  const candidates = parseKeywords(result.text, 12);
+  const candidates = parseKeywords(result.text, 20);
   if (candidates.length === 0) return { error: '추천을 읽지 못했어요. 한 번 더 눌러 주세요.', status: 502 };
 
-  const counts = await Promise.all(candidates.map((c) => blogCount(c.keyword)));
-  const trendMap = await trends(candidates.map((c) => c.keyword));
-  candidates.forEach((c, idx) => {
+  let { kept, excluded, judged } = await dropPosted(candidates, posted);
+
+  // 빠져서 모자라면 한 번 더 받아 채웁니다.
+  const lifeShort = WANT.life - kept.filter((c) => !isIt(c)).length;
+  const itShort = WANT.it - kept.filter(isIt).length;
+  let refilled = false;
+  if (lifeShort > 0 || itShort > 0) {
+    const more = await generateJson(
+      buildNaverKeywordPrompt(
+        newsList,
+        topic,
+        [...exclude, ...candidates.map((c) => c.keyword)],
+        posted,
+        { life: Math.max(lifeShort, 0) + 3, it: Math.max(itShort, 0) + 2 },
+      ),
+      { search: false },
+    );
+    if (!('error' in more)) {
+      const known = new Set(candidates.map((c) => c.keyword));
+      const extra = parseKeywords(more.text, 20).filter((c) => !known.has(c.keyword));
+      const r2 = await dropPosted(extra, posted);
+      kept = [...kept, ...r2.kept];
+      excluded = [...excluded, ...r2.excluded];
+      judged = judged && (r2.judged || extra.length === 0);
+      refilled = true;
+    }
+  }
+
+  const counts = await Promise.all(kept.map((c) => blogCount(c.keyword)));
+  const trendMap = await trends(kept.map((c) => c.keyword));
+  kept.forEach((c, idx) => {
     c.blogCount = counts[idx];
     c.trend = trendMap[c.keyword] ?? 'unknown';
     c.news = (c.newsRefs ?? [])
-      .filter((n) => Number.isInteger(n) && n >= 0 && n < news.length)
+      .filter((n) => Number.isInteger(n) && n >= 0 && n < newsList.length)
       .slice(0, 3)
-      .map((n) => ({ title: news[n].title, link: news[n].link, date: news[n].date }));
+      .map((n) => ({ title: newsList[n].title, link: newsList[n].link, date: newsList[n].date }));
   });
 
-  const isIt = (c: KeywordIdea) => c.category.includes('IT');
-  const life = candidates.filter((c) => !isIt(c)).sort((a, b) => score(b) - score(a)).slice(0, 5);
-  const it = candidates.filter(isIt).sort((a, b) => score(b) - score(a)).slice(0, 3);
-  return { keywords: [...life, ...it] };
+  const life = kept.filter((c) => !isIt(c)).sort((a, b) => score(b) - score(a)).slice(0, WANT.life);
+  const it = kept.filter(isIt).sort((a, b) => score(b) - score(a)).slice(0, WANT.it);
+  return { keywords: [...life, ...it], excluded, judged, refilled };
 }
 
 function parseKeywords(text: string, max = 3): KeywordIdea[] {
@@ -321,29 +417,62 @@ async function handle(request: Request, ctx: { stage: string }): Promise<Respons
     return Response.json({ ok: true });
   }
 
+  if (input.mode === 'posts') {
+    ctx.stage = '블로그 글 목록 읽기';
+    const id = blogIdOf(typeof input.blogId === 'string' ? input.blogId : '');
+    const r = id ? await readBlogTitles(id) : { titles: [], error: '블로그 주소가 없어요.' };
+    return Response.json({ blogId: id, titles: r.titles, error: r.error });
+  }
+
   if (input.mode === 'keywords') {
     ctx.stage = '키워드 추천';
     const topic = typeof input.topic === 'string' ? input.topic.trim().slice(0, 100) : '';
     const exclude = strList(input.exclude, 80).map((k) => k.slice(0, 60));
 
+    // 이미 올린 글: 블로그 RSS에서 읽은 것 + 화면에 저장해 둔 것(예전에 읽은 것, 형이 붙여 넣은 것)
+    ctx.stage = '블로그 글 목록 읽기';
+    const blogId = blogIdOf(typeof input.blogId === 'string' ? input.blogId : '');
+    const blog = blogId ? await readBlogTitles(blogId) : { titles: [] as string[], error: '' };
+    const saved = strList(input.postedTitles, 500).map((t) => t.slice(0, 120));
+    const posted = Array.from(new Set([...blog.titles, ...saved]));
+    const blogInfo = { blogId, read: blog.titles, error: blog.error, total: posted.length };
+
+    ctx.stage = '키워드 추천';
     if (naverReady()) {
-      const r = await recommendWithNaver(topic, exclude);
+      const r = await recommendWithNaver(topic, exclude, posted);
       if (r && 'error' in r) {
-        return Response.json({ error: r.error }, { status: r.status });
+        return Response.json({ error: r.error, blog: blogInfo }, { status: r.status });
       }
       if (r && r.keywords.length > 0) {
-        return Response.json({ keywords: r.keywords, basis: 'naver', searched: true, sources: [] });
+        return Response.json({
+          keywords: r.keywords,
+          basis: 'naver',
+          searched: true,
+          sources: [],
+          blog: blogInfo,
+          excluded: r.excluded,
+          judged: r.judged,
+        });
       }
-      // 뉴스를 못 가져왔으면 아래 Gemini 방식으로 넘어갑니다.
+      // 뉴스를 못 가져왔거나 다 빠졌으면 아래 Gemini 방식으로 넘어갑니다.
     }
 
-    const result = await generateJson(buildKeywordPrompt(topic, exclude), { search: true });
+    const result = await generateJson(buildKeywordPrompt(topic, exclude, posted), { search: true });
     if ('error' in result) {
-      return Response.json({ error: result.error }, { status: result.status });
+      return Response.json({ error: result.error, blog: blogInfo }, { status: result.status });
     }
-    const keywords = parseKeywords(result.text, 8);
+    const parsed = parseKeywords(result.text, 8);
+    const dropped = await dropPosted(parsed, posted);
+    const keywords = dropped.kept;
     if (keywords.length === 0) {
-      return Response.json({ error: '추천을 읽지 못했어요. 한 번 더 눌러 주세요.' }, { status: 502 });
+      return Response.json(
+        {
+          error: parsed.length ? '추천이 모두 이미 쓴 글과 겹쳐서 빠졌어요. 한 번 더 눌러 주세요.' : '추천을 읽지 못했어요. 한 번 더 눌러 주세요.',
+          blog: blogInfo,
+          excluded: dropped.excluded,
+        },
+        { status: 502 },
+      );
     }
     return Response.json({
       keywords,
@@ -351,6 +480,9 @@ async function handle(request: Request, ctx: { stage: string }): Promise<Respons
       naverError: naverReady() ? naverLastError() : '',
       searched: result.searched,
       sources: result.sources,
+      blog: blogInfo,
+      excluded: dropped.excluded,
+      judged: dropped.judged,
     });
   }
 
